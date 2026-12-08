@@ -15,8 +15,26 @@ import {
   extractKeyFromUrl,
   extractKeyFromCurrentWindow,
 } from './utils/crypto';
-import { NoteState, ClipItem, ConnectedDevice, StickyColor, SharedFileOffer, FileTransferProgress } from './types';
-import { P2pFileManager, isWebRtcSupported, sanitizeFilename } from './utils/p2pFiles';
+import {
+  NoteState,
+  ClipItem,
+  ConnectedDevice,
+  StickyColor,
+  SharedFileOffer,
+  FileTransferProgress,
+  ConnectionFeedback,
+  SavedFileRecord,
+} from './types';
+import {
+  P2pFileManager,
+  getSafePreviewMime,
+  hasNativeFileOpenSupport,
+  inferPreviewKind,
+  isWebRtcSupported,
+  openNativeSavedFile,
+  revealNativeSavedFile,
+  sanitizeFilename,
+} from './utils/p2pFiles';
 import { AndroidApp } from './platforms/AndroidApp';
 import { WindowsApp } from './platforms/WindowsApp';
 import { LanDirectModal } from './components/LanDirectModal';
@@ -26,6 +44,7 @@ import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
 import { UpdateModal } from './components/UpdateModal';
 import { PinModal } from './components/PinModal';
 import { TroubleshootModal } from './components/TroubleshootModal';
+import { FilePreviewModal } from './components/FilePreviewModal';
 import {
   IS_PLAY_STORE_BUILD,
   UpdateCheckResult,
@@ -37,7 +56,67 @@ import {
   getSkippedVersion,
   setSkippedVersion,
 } from './utils/updater';
-import { Bell, CheckCircle2, QrCode } from 'lucide-react';
+import { Bell, CheckCircle2, Loader2, QrCode } from 'lucide-react';
+
+const DEFAULT_CLOUD_RELAY_URL = (
+  (import.meta as any).env?.VITE_CLOUD_RELAY_URL ||
+  'https://ais-pre-5ga5gh2ezzkhy2wdf5imkd-637685010854.europe-west3.run.app'
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+const SAVED_FILES_STORAGE_KEY = 'notejotter_saved_files';
+const MAX_STORED_SAVED_FILES = 80;
+
+function loadPersistedSavedFiles(): Record<string, SavedFileRecord> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(SAVED_FILES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, SavedFileRecord> = {};
+    for (const [id, rec] of Object.entries<any>(parsed)) {
+      if (rec && typeof rec.fileId === 'string' && typeof rec.name === 'string') {
+        out[id] = {
+          fileId: rec.fileId,
+          name: rec.name,
+          mime: typeof rec.mime === 'string' ? rec.mime : 'application/octet-stream',
+          size: Number(rec.size || 0),
+          savedAt: Number(rec.savedAt || Date.now()),
+          locationLabel: typeof rec.locationLabel === 'string' ? rec.locationLabel : 'Downloads',
+          androidUri: typeof rec.androidUri === 'string' ? rec.androidUri : undefined,
+          electronSavedId: typeof rec.electronSavedId === 'string' ? rec.electronSavedId : undefined,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistSavedFiles(records: Record<string, SavedFileRecord>) {
+  try {
+    const sorted = Object.values(records)
+      .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
+      .slice(0, MAX_STORED_SAVED_FILES);
+    const serializable: Record<string, Omit<SavedFileRecord, 'objectUrl'>> = {};
+    for (const rec of sorted) {
+      serializable[rec.fileId] = {
+        fileId: rec.fileId,
+        name: rec.name,
+        mime: rec.mime,
+        size: rec.size,
+        savedAt: rec.savedAt,
+        locationLabel: rec.locationLabel,
+        androidUri: rec.androidUri,
+        electronSavedId: rec.electronSavedId,
+      };
+    }
+    safeStorageSet(SAVED_FILES_STORAGE_KEY, JSON.stringify(serializable));
+  } catch {}
+}
 
 function buildWebSocketUrl(rawHost: string, port: number): string {
   const trimmed = (rawHost || '').trim();
@@ -408,6 +487,18 @@ export default function App() {
   });
   const [buzzNotification, setBuzzNotification] = useState<string | null>(null);
   const [statusToast, setStatusToast] = useState<{ message: string; type: 'info' | 'success' } | null>(null);
+  const [cloudRelayUrl, setCloudRelayUrl] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = (localStorage.getItem('clipsync_relay_url') || '').trim().replace(/\/+$/, '');
+      if (saved && /^https:\/\//i.test(saved)) return saved;
+    }
+    return DEFAULT_CLOUD_RELAY_URL;
+  });
+  const [connectionFeedback, setConnectionFeedback] = useState<ConnectionFeedback>(() => ({
+    phase: 'idle',
+    label: '',
+    updatedAt: Date.now(),
+  }));
 
   // References
   const wsRef = useRef<WebSocket | null>(null);
@@ -422,13 +513,22 @@ export default function App() {
   const e2eeKeyRef = useRef<string>(e2eeKey);
   const e2eeEnabledRef = useRef<boolean>(e2eeEnabled);
   const remotePcTargetRef = useRef<{ host: string; port: number } | null>(remotePcTarget);
+  const pinRef = useRef<string>(pin);
 
   // Direct Peer-to-Peer (WebRTC DataChannel) File Streaming State — zero server storage
   const [sharedFiles, setSharedFiles] = useState<SharedFileOffer[]>([]);
   const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgress>>({});
+  const [savedFiles, setSavedFiles] = useState<Record<string, SavedFileRecord>>(() =>
+    loadPersistedSavedFiles()
+  );
+  const [previewState, setPreviewState] = useState<{
+    file: SharedFileOffer;
+    localObjectUrl?: string;
+  } | null>(null);
   const p2pManagerRef = useRef<P2pFileManager | null>(null);
   const localOffersRef = useRef<SharedFileOffer[]>([]);
   const lastWireFilesRef = useRef<any[]>([]);
+  const savedFilesRef = useRef<Record<string, SavedFileRecord>>(savedFiles);
   const roomScopeRef = useRef<string>('');
 
   useEffect(() => {
@@ -444,7 +544,18 @@ export default function App() {
     remotePcTargetRef.current = remotePcTarget;
   }, [remotePcTarget]);
 
+  useEffect(() => {
+    pinRef.current = pin;
+  }, [pin]);
+
+  useEffect(() => {
+    savedFilesRef.current = savedFiles;
+  }, [savedFiles]);
+
   const isE2eeActive = Boolean(e2eeEnabled && e2eeKey.trim() && isWebCryptoAvailable());
+  const isInternetRoom =
+    isHostedHttpsBrowser() ||
+    Boolean(remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host));
 
   const encryptForWire = useCallback(async (plaintext: string): Promise<string> => {
     if (!plaintext) return '';
@@ -558,6 +669,20 @@ export default function App() {
           [progress.fileId]: progress,
         }));
       },
+      onFileSaved: (record: SavedFileRecord) => {
+        setSavedFiles((prev) => {
+          const existing = prev[record.fileId];
+          if (existing?.objectUrl && existing.objectUrl !== record.objectUrl) {
+            try {
+              URL.revokeObjectURL(existing.objectUrl);
+            } catch {}
+          }
+          const next = { ...prev, [record.fileId]: record };
+          savedFilesRef.current = next;
+          persistSavedFiles(next);
+          return next;
+        });
+      },
       onNotify: (message: string, tone: 'success' | 'info') => {
         showToast(message, tone);
       },
@@ -570,10 +695,17 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Destroy any active WebRTC connections on unmount
+  // Destroy any active WebRTC connections & revoke in-memory preview URLs on unmount
   useEffect(() => {
     return () => {
       p2pManagerRef.current?.clearAll();
+      for (const rec of Object.values(savedFilesRef.current)) {
+        if (rec.objectUrl) {
+          try {
+            URL.revokeObjectURL(rec.objectUrl);
+          } catch {}
+        }
+      }
     };
   }, []);
 
@@ -713,8 +845,146 @@ export default function App() {
     }
   }, []);
 
+  const closeFilePreview = useCallback(() => {
+    setPreviewState((prev) => {
+      if (prev?.localObjectUrl) {
+        try {
+          URL.revokeObjectURL(prev.localObjectUrl);
+        } catch {}
+      }
+      return null;
+    });
+  }, []);
+
+  const clearStaleSavedRecord = useCallback((fileId: string) => {
+    setSavedFiles((prev) => {
+      if (!(fileId in prev)) return prev;
+      const old = prev[fileId];
+      if (old?.objectUrl) {
+        try {
+          URL.revokeObjectURL(old.objectUrl);
+        } catch {}
+      }
+      const next = { ...prev };
+      delete next[fileId];
+      savedFilesRef.current = next;
+      persistSavedFiles(next);
+      return next;
+    });
+    setFileTransfers((prev) => {
+      if (prev[fileId]?.status !== 'done') return prev;
+      const next = { ...prev };
+      delete next[fileId];
+      return next;
+    });
+  }, []);
+
+  const handleOpenOnDevice = useCallback(
+    async (file: SharedFileOffer, record: SavedFileRecord) => {
+      const res = await openNativeSavedFile(record);
+      if (res.ok) {
+        if (res.revealedOnly) {
+          showToast('Shown in folder for safety', 'info');
+        }
+        return;
+      }
+      if (res.missing) {
+        clearStaleSavedRecord(file.id);
+        closeFilePreview();
+        showToast('File moved or deleted — tap Download to save again', 'info');
+        return;
+      }
+      showToast(res.reason || `Saved in ${record.locationLabel}`, 'info');
+    },
+    [clearStaleSavedRecord, closeFilePreview, showToast]
+  );
+
+  const handleRevealInFolder = useCallback(
+    async (record: SavedFileRecord) => {
+      const res = await revealNativeSavedFile(record);
+      if (!res.ok) {
+        if (res.missing) {
+          clearStaleSavedRecord(record.fileId);
+          closeFilePreview();
+          showToast('File moved or deleted — tap Download to save again', 'info');
+        } else {
+          showToast(res.reason || 'Could not open folder', 'info');
+        }
+      }
+    },
+    [clearStaleSavedRecord, closeFilePreview, showToast]
+  );
+
+  const handleOpenFile = useCallback(
+    async (offer: SharedFileOffer) => {
+      if (offer.isLocal) {
+        const localFile = p2pManagerRef.current?.getLocalFile(offer.id);
+        if (!localFile) {
+          showToast('File is no longer loaded in this session', 'info');
+          return;
+        }
+        const kind = inferPreviewKind(localFile.type || offer.mime, offer.name);
+        let localObjectUrl: string | undefined;
+        if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'text') {
+          const safeMime = getSafePreviewMime(localFile.type || offer.mime, offer.name);
+          const typedBlob =
+            localFile.type === safeMime
+              ? localFile
+              : new Blob([localFile], { type: safeMime });
+          localObjectUrl = URL.createObjectURL(typedBlob);
+        }
+        setPreviewState((prev) => {
+          if (prev?.localObjectUrl) {
+            try {
+              URL.revokeObjectURL(prev.localObjectUrl);
+            } catch {}
+          }
+          return { file: offer, localObjectUrl };
+        });
+        return;
+      }
+
+      const record = savedFilesRef.current[offer.id];
+      const kind = inferPreviewKind(record?.mime || offer.mime, record?.name || offer.name);
+      const hasInlinePreview = Boolean(
+        record?.objectUrl &&
+          (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'text')
+      );
+
+      // Prefer instant in-app viewer when previewable media is in RAM
+      if (hasInlinePreview) {
+        setPreviewState({ file: offer });
+        return;
+      }
+
+      // Otherwise on Android/Electron, launch straight in device's native viewer
+      if (record && hasNativeFileOpenSupport(record)) {
+        const res = await openNativeSavedFile(record);
+        if (res.ok) {
+          if (res.revealedOnly) {
+            showToast('Shown in folder for safety', 'info');
+          }
+          return;
+        }
+        if (res.missing) {
+          clearStaleSavedRecord(offer.id);
+          showToast('File moved or deleted — tap Download to save again', 'info');
+          return;
+        }
+      }
+
+      // Fallback to details modal (shows saved location + optional Save copy, never re-downloads automatically)
+      setPreviewState({ file: offer });
+    },
+    [clearStaleSavedRecord, showToast]
+  );
+
   const handleDownloadFile = useCallback(
-    (offer: SharedFileOffer) => {
+    (offer: SharedFileOffer, forceRedownload = false) => {
+      if (!forceRedownload && !offer.isLocal && savedFilesRef.current[offer.id]) {
+        void handleOpenFile(offer);
+        return;
+      }
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         showToast('Connect to room first to download', 'info');
         return;
@@ -723,10 +993,11 @@ export default function App() {
         offer.id,
         offer.name,
         offer.size,
-        offer.senderDeviceId
+        offer.senderDeviceId,
+        offer.mime
       );
     },
-    [showToast]
+    [handleOpenFile, showToast]
   );
 
   const handleCancelTransfer = useCallback((transferId: string) => {
@@ -753,6 +1024,11 @@ export default function App() {
         if (info?.allIps && Array.isArray(info.allIps)) {
           setAllIps(info.allIps);
         }
+        const hasRemoteTarget = Boolean(
+          remotePcTargetRef.current || localStorage.getItem('clipsync_remote_target')
+        );
+        if (hasRemoteTarget) return;
+
         if (info?.ip && info.ip !== '127.0.0.1') {
           setLanIp(info.ip);
           safeStorageSet('clipsync_lan_ip', info.ip);
@@ -762,6 +1038,7 @@ export default function App() {
           safeStorageSet('clipsync_lan_port', String(info.port));
         }
         if (info?.pin) {
+          pinRef.current = info.pin;
           setPin(info.pin);
           safeStorageSet('clipsync_pin', info.pin);
         }
@@ -769,12 +1046,15 @@ export default function App() {
 
       // Listen for dynamic port failover from Electron host
       const unsubPort = electronAPI.onPortUpdated?.((newPort: number) => {
+        if (remotePcTargetRef.current) return;
         setLanPort(newPort);
         safeStorageSet('clipsync_lan_port', String(newPort));
       });
 
       // Listen for PIN changes
       const unsubPin = electronAPI.onPinUpdated?.((newPin: string) => {
+        if (remotePcTargetRef.current) return;
+        pinRef.current = newPin;
         setPin(newPin);
         safeStorageSet('clipsync_pin', newPin);
       });
@@ -868,6 +1148,14 @@ export default function App() {
   useEffect(() => {
     let isMounted = true;
     let heartbeatInterval: NodeJS.Timeout | null = null;
+    let handshakeTimeout: NodeJS.Timeout | null = null;
+
+    function clearHandshakeTimer() {
+      if (handshakeTimeout) {
+        clearTimeout(handshakeTimeout);
+        handshakeTimeout = null;
+      }
+    }
 
     function connectWs() {
       const params = new URLSearchParams(window.location.search);
@@ -876,8 +1164,8 @@ export default function App() {
       const storedIp = localStorage.getItem('clipsync_lan_ip');
       const storedPort = localStorage.getItem('clipsync_lan_port');
 
-      let targetHost = paramHost || storedIp || lanIp;
-      let targetPort = paramPort ? parseInt(paramPort, 10) : (storedPort ? parseInt(storedPort, 10) : lanPort);
+      const targetHost = paramHost || storedIp || lanIp;
+      const targetPort = paramPort ? parseInt(paramPort, 10) : (storedPort ? parseInt(storedPort, 10) : lanPort);
 
       const isCapacitor = typeof window !== 'undefined' && Boolean((window as any).Capacitor);
       const isMobileLocal = (isCapacitor || isMobile) && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
@@ -886,11 +1174,17 @@ export default function App() {
       if (isMobileLocal && (!storedIp || storedIp === 'localhost' || storedIp === '127.0.0.1')) {
         setNeedsPairing(true);
         setIsConnected(false);
+        setConnectionFeedback({
+          phase: 'needs-pairing',
+          label: 'Scan PC QR to connect',
+          updatedAt: Date.now(),
+        });
         return;
       }
       setNeedsPairing(false);
 
       const isJoiningRemotePc = Boolean(remotePcTarget && remotePcTarget.host);
+      const displayTargetHost = isJoiningRemotePc && remotePcTarget ? remotePcTarget.host : targetHost;
       let wsUrl = '';
       if (isJoiningRemotePc && remotePcTarget) {
         // Windows-to-Windows (or remote relay) Client Mode
@@ -913,6 +1207,55 @@ export default function App() {
         // Explicit LAN Host & Port or remote wss:// URL (e.g. Android phone connecting to PC)
         wsUrl = buildWebSocketUrl(targetHost || '127.0.0.1', targetPort);
       }
+
+      const isSecureWs = /^wss:\/\//i.test(wsUrl);
+
+      if (
+        IS_PLAY_STORE_BUILD &&
+        /^ws:\/\//i.test(wsUrl) &&
+        !/^ws:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(wsUrl)
+      ) {
+        setNeedsPairing(false);
+        setIsConnected(false);
+        setConnectionFeedback({
+          phase: 'blocked-cleartext',
+          label: 'Local Wi-Fi QR blocked',
+          detail:
+            'Play Store builds require encrypted https:// sync. Switch your PC to the Internet tab and scan that QR instead.',
+          targetHost: displayTargetHost,
+          room: sessionId,
+          isSecure: false,
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+
+      let receivedSync = false;
+      clearHandshakeTimer();
+      setConnectionFeedback({
+        phase: 'connecting',
+        label: isSecureWs ? 'Connecting over internet...' : 'Connecting on local Wi-Fi...',
+        targetHost: displayTargetHost,
+        room: sessionId,
+        isSecure: isSecureWs,
+        updatedAt: Date.now(),
+      });
+
+      handshakeTimeout = setTimeout(() => {
+        if (!receivedSync && isMounted && !suppressReconnectRef.current) {
+          setConnectionFeedback({
+            phase: 'error',
+            label: 'Timed out reaching server',
+            detail: isSecureWs
+              ? 'Check your internet connection or verify the server URL.'
+              : `Check that both devices are on the same Wi-Fi and PC firewall allows port ${targetPort || 8432}.`,
+            targetHost: displayTargetHost,
+            room: sessionId,
+            isSecure: isSecureWs,
+            updatedAt: Date.now(),
+          });
+        }
+      }, 10_000);
 
       try {
         const ws = new WebSocket(wsUrl);
@@ -961,7 +1304,7 @@ export default function App() {
             JSON.stringify({
               type: 'join',
               sessionId,
-              pin,
+              pin: pinRef.current,
               deviceId,
               deviceName: deviceInfo.name,
               deviceType: currentPlatform === 'android' ? 'mobile' : 'desktop',
@@ -1020,9 +1363,19 @@ export default function App() {
 
             // PIN Security Authentication Error / Rate-Limit Lockout / Host Kick
             if (msg.type === 'auth:error') {
+              clearHandshakeTimer();
               suppressReconnectRef.current = true;
               setPinErrorMessage(msg.message || 'Incorrect PIN');
               setIsConnected(false);
+              setConnectionFeedback({
+                phase: 'auth-error',
+                label: msg.locked ? 'Locked temporarily' : 'Incorrect PIN',
+                detail: msg.message || 'Check the 4-digit PIN on your PC.',
+                targetHost: displayTargetHost,
+                room: sessionId,
+                isSecure: isSecureWs,
+                updatedAt: Date.now(),
+              });
               if (msg.kicked) {
                 showToast('Disconnected by host', 'info');
               }
@@ -1031,8 +1384,11 @@ export default function App() {
             }
 
             if (msg.type === 'sync') {
+              receivedSync = true;
+              clearHandshakeTimer();
               suppressReconnectRef.current = false;
               if (msg.pin) {
+                pinRef.current = msg.pin;
                 setPin(msg.pin);
                 safeStorageSet('clipsync_pin', msg.pin);
               }
@@ -1058,8 +1414,9 @@ export default function App() {
                   safeStorageSet('clipsync_history', JSON.stringify(clips));
                 }
               }
+              let remoteOnly: ConnectedDevice[] = [];
               if (msg.clients && Array.isArray(msg.clients)) {
-                const remoteOnly = msg.clients.filter((c: any) => c.deviceId !== deviceId);
+                remoteOnly = msg.clients.filter((c: any) => c.deviceId !== deviceId);
                 setConnectedDevices(remoteOnly);
               }
               if (Array.isArray(msg.files)) {
@@ -1071,13 +1428,52 @@ export default function App() {
                 );
                 setSharedFiles([...pendingLocals, ...decoded]);
               }
+              if (remoteOnly.length > 0) {
+                setConnectionFeedback({
+                  phase: 'connected',
+                  label: `Synced with ${remoteOnly[0]?.deviceName || 'PC'}`,
+                  detail:
+                    remoteOnly.length > 1
+                      ? `${remoteOnly.length} devices connected`
+                      : 'Live sync & P2P files ready',
+                  targetHost: displayTargetHost,
+                  room: sessionId,
+                  isSecure: isSecureWs,
+                  peerCount: remoteOnly.length,
+                  updatedAt: Date.now(),
+                });
+              } else {
+                setConnectionFeedback({
+                  phase: 'waiting-for-peer',
+                  label: currentPlatform === 'android' ? 'Waiting for PC...' : 'Room ready',
+                  detail:
+                    sessionId !== 'DEFAULT'
+                      ? `Connected to room ${sessionId}, but no other device is online yet. Keep your PC open or check the Room ID.`
+                      : 'Connected to room. Waiting for paired device.',
+                  targetHost: displayTargetHost,
+                  room: sessionId,
+                  isSecure: isSecureWs,
+                  peerCount: 0,
+                  updatedAt: Date.now(),
+                });
+              }
               if (missingKey) {
-                showToast('Encrypted session — scan QR or enter E2EE key in Setup', 'info');
+                showToast('Encrypted session — scan QR or enter E2EE key in Settings', 'info');
               } else if (currentPlatform === 'android' || isJoiningRemotePc) {
-                showToast(isJoiningRemotePc ? 'Synced with remote PC' : 'Synced with PC', 'success');
+                if (remoteOnly.length > 0) {
+                  showToast(isJoiningRemotePc ? 'Synced with remote PC' : 'Synced with PC', 'success');
+                } else if (currentPlatform === 'android' || !msg.roomCreated) {
+                  showToast(
+                    sessionId !== 'DEFAULT'
+                      ? `Waiting for PC in room ${sessionId}`
+                      : 'Waiting for paired device...',
+                    'info'
+                  );
+                }
               }
             } else if (msg.type === 'pin:updated') {
               if (msg.pin) {
+                pinRef.current = msg.pin;
                 setPin(msg.pin);
                 safeStorageSet('clipsync_pin', msg.pin);
                 showToast(`Pairing PIN updated: ${msg.pin}`, 'info');
@@ -1142,7 +1538,37 @@ export default function App() {
               }
             } else if (msg.type === 'presence') {
               if (msg.clients && Array.isArray(msg.clients)) {
-                setConnectedDevices(msg.clients.filter((c: any) => c.deviceId !== deviceId));
+                const remoteOnly = msg.clients.filter((c: any) => c.deviceId !== deviceId);
+                setConnectedDevices(remoteOnly);
+                if (remoteOnly.length > 0) {
+                  setConnectionFeedback({
+                    phase: 'connected',
+                    label: `Synced with ${remoteOnly[0]?.deviceName || 'PC'}`,
+                    detail:
+                      remoteOnly.length > 1
+                        ? `${remoteOnly.length} devices connected`
+                        : 'Live sync & P2P files ready',
+                    targetHost: displayTargetHost,
+                    room: sessionId,
+                    isSecure: isSecureWs,
+                    peerCount: remoteOnly.length,
+                    updatedAt: Date.now(),
+                  });
+                } else {
+                  setConnectionFeedback({
+                    phase: 'waiting-for-peer',
+                    label: currentPlatform === 'android' ? 'Waiting for PC...' : 'Room ready',
+                    detail:
+                      sessionId !== 'DEFAULT'
+                        ? `Connected to room ${sessionId}, waiting for another device.`
+                        : 'Connected to room. Waiting for paired device.',
+                    targetHost: displayTargetHost,
+                    room: sessionId,
+                    isSecure: isSecureWs,
+                    peerCount: 0,
+                    updatedAt: Date.now(),
+                  });
+                }
               }
               if (msg.event === 'joined' && msg.deviceName && msg.deviceName !== deviceInfo.name) {
                 playSyncChime(soundEnabled);
@@ -1193,10 +1619,24 @@ export default function App() {
 
         ws.onclose = () => {
           if (!isMounted) return;
+          clearHandshakeTimer();
           setIsConnected(false);
           if (heartbeatInterval) clearInterval(heartbeatInterval);
           // Do not auto-retry if blocked by wrong PIN / lockout / host kick
           if (suppressReconnectRef.current) return;
+          if (!receivedSync) {
+            setConnectionFeedback({
+              phase: 'error',
+              label: 'Could not reach server',
+              detail: isSecureWs
+                ? 'Unable to reach internet relay — retrying automatically...'
+                : 'Could not reach PC on local Wi-Fi — retrying...',
+              targetHost: displayTargetHost,
+              room: sessionId,
+              isSecure: isSecureWs,
+              updatedAt: Date.now(),
+            });
+          }
           reconnectTimeoutRef.current = setTimeout(() => {
             connectWs();
           }, 3000);
@@ -1206,7 +1646,17 @@ export default function App() {
           ws.close();
         };
       } catch (e) {
+        clearHandshakeTimer();
         console.error('WS Connection initialization error:', e);
+        setConnectionFeedback({
+          phase: 'error',
+          label: 'Invalid server address',
+          detail: 'Check the server address in Settings or re-scan the QR code.',
+          targetHost: displayTargetHost,
+          room: sessionId,
+          isSecure: isSecureWs,
+          updatedAt: Date.now(),
+        });
       }
     }
 
@@ -1214,11 +1664,12 @@ export default function App() {
 
     return () => {
       isMounted = false;
+      clearHandshakeTimer();
       if (heartbeatInterval) clearInterval(heartbeatInterval);
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (wsRef.current) wsRef.current.close();
     };
-  }, [sessionId, deviceId, deviceInfo.name, currentPlatform, soundEnabled, wsRetryTrigger, lanIp, lanPort, isMobile, pin, remotePcTarget, isElectron, encryptForWire, decryptHistoryList, decryptFileOffers, showToast]);
+  }, [sessionId, deviceId, deviceInfo.name, currentPlatform, soundEnabled, wsRetryTrigger, lanIp, lanPort, isMobile, remotePcTarget, isElectron, encryptForWire, decryptHistoryList, decryptFileOffers, showToast]);
 
   // Live Instant Typing Sync with monotonic revision bump & optional AES-256-GCM E2EE
   const handleTextChange = (newContent: string) => {
@@ -1409,6 +1860,7 @@ export default function App() {
   const handlePinSubmit = (enteredPin: string) => {
     const clean = enteredPin.trim();
     suppressReconnectRef.current = false;
+    pinRef.current = clean;
     setPin(clean);
     safeStorageSet('clipsync_pin', clean);
     setIsPinModalOpen(false);
@@ -1421,12 +1873,14 @@ export default function App() {
     if (!remotePcTarget && (window as any).electronAPI?.regeneratePin) {
       const newPin = await (window as any).electronAPI.regeneratePin();
       if (newPin) {
+        pinRef.current = newPin;
         setPin(newPin);
         safeStorageSet('clipsync_pin', newPin);
         showToast(`New PIN: ${newPin}`, 'success');
       }
     } else {
       const newPin = generateSecurePinBrowser();
+      pinRef.current = newPin;
       setPin(newPin);
       safeStorageSet('clipsync_pin', newPin);
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -1484,11 +1938,16 @@ export default function App() {
   const handleRegenerateRoom = () => {
     const freshRoom = generateSecureRoomId();
     const freshPin = generateSecurePinBrowser();
+    const keepElectronInternetRelay = Boolean(
+      isElectron && remotePcTargetRef.current?.host && /^(https|wss):\/\//i.test(remotePcTargetRef.current.host)
+    );
     suppressReconnectRef.current = false;
-    setRemotePcTarget(null);
-    try {
-      localStorage.removeItem('clipsync_remote_target');
-    } catch {}
+    if (!keepElectronInternetRelay) {
+      setRemotePcTarget(null);
+      try {
+        localStorage.removeItem('clipsync_remote_target');
+      } catch {}
+    }
     if (isHostedHttpsBrowser()) {
       const hostedPort = window.location.port ? parseInt(window.location.port, 10) : 443;
       setLanIp(window.location.hostname);
@@ -1498,6 +1957,7 @@ export default function App() {
     }
     setSessionId(freshRoom);
     safeStorageSet('clipsync_room', freshRoom);
+    pinRef.current = freshPin;
     setPin(freshPin);
     safeStorageSet('clipsync_pin', freshPin);
     if (isWebCryptoAvailable()) {
@@ -1519,6 +1979,58 @@ export default function App() {
     setConnectedDevices([]);
     setWsRetryTrigger((prev) => prev + 1);
     showToast(`New room: ${freshRoom}`, 'success');
+  };
+
+  // Start hosting a private encrypted room over the internet (1-click inside Windows desktop app)
+  const handleStartInternetHost = (rawRelayUrl: string) => {
+    const candidate = (rawRelayUrl || cloudRelayUrl || DEFAULT_CLOUD_RELAY_URL).trim();
+    if (!candidate) return;
+    let origin = '';
+    let port = 443;
+    try {
+      const withScheme = /^(https?|wss?):\/\//i.test(candidate) ? candidate : `https://${candidate}`;
+      const normalized = withScheme.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+      const parsed = new URL(normalized);
+      if (parsed.protocol !== 'https:') {
+        showToast('Internet relay must use https://', 'info');
+        return;
+      }
+      origin = parsed.origin;
+      port = parsed.port ? parseInt(parsed.port, 10) : 443;
+    } catch {
+      showToast('Enter a valid https:// relay URL', 'info');
+      return;
+    }
+
+    const freshRoom = generateSecureRoomId();
+    const freshPin = generateSecurePinBrowser();
+    const nextTarget = { host: origin, port };
+
+    suppressReconnectRef.current = false;
+    setCloudRelayUrl(origin);
+    safeStorageSet('clipsync_relay_url', origin);
+    remotePcTargetRef.current = nextTarget;
+    setRemotePcTarget(nextTarget);
+    safeStorageSet('clipsync_remote_target', JSON.stringify(nextTarget));
+    setSessionId(freshRoom);
+    safeStorageSet('clipsync_room', freshRoom);
+    pinRef.current = freshPin;
+    setPin(freshPin);
+    safeStorageSet('clipsync_pin', freshPin);
+
+    if (isWebCryptoAvailable()) {
+      try {
+        const freshKey = generateE2eeKey();
+        setE2eeKey(freshKey);
+        safeStorageSet('clipsync_e2ee_key', freshKey);
+        setE2eeEnabled(true);
+        safeStorageSet('clipsync_e2ee_enabled', 'true');
+      } catch {}
+    }
+
+    setConnectedDevices([]);
+    setWsRetryTrigger((prev) => prev + 1);
+    showToast(`Internet room ${freshRoom} ready`, 'success');
   };
 
   // Windows ↔ Windows / Hosted Invite Link: Join another PC or remote HTTPS room
@@ -1568,6 +2080,7 @@ export default function App() {
       safeStorageSet('clipsync_room', resolvedRoom);
     }
     if (resolvedPin) {
+      pinRef.current = resolvedPin;
       setPin(resolvedPin);
       safeStorageSet('clipsync_pin', resolvedPin);
     }
@@ -1586,6 +2099,7 @@ export default function App() {
   // Return Windows PC (or hosted browser) from Client Mode back to its own Host Mode
   const handleReturnToLocalHost = async () => {
     suppressReconnectRef.current = false;
+    remotePcTargetRef.current = null;
     setRemotePcTarget(null);
     try {
       localStorage.removeItem('clipsync_remote_target');
@@ -1596,6 +2110,7 @@ export default function App() {
       try {
         const info = await (window as any).electronAPI.getLocalInfo();
         if (info?.pin) {
+          pinRef.current = info.pin;
           setPin(info.pin);
           safeStorageSet('clipsync_pin', info.pin);
         }
@@ -1667,6 +2182,7 @@ export default function App() {
           safeStorageSet('clipsync_room', 'DEFAULT');
         }
         if (scannedPin) {
+          pinRef.current = scannedPin;
           setPin(scannedPin);
           safeStorageSet('clipsync_pin', scannedPin);
         }
@@ -1798,19 +2314,52 @@ export default function App() {
         </div>
       )}
 
-      {/* Succinct SwiftUI Offline Pill */}
+      {/* Succinct SwiftUI Offline / Connecting / Blocked Pill */}
       {!isConnected && !needsPairing && (
         <div className="fixed top-12 left-1/2 -translate-x-1/2 z-40">
           <button
             onClick={() => setIsTroubleshootOpen(true)}
             className="px-2.5 py-0.5 bg-[#1c1c1e]/85 hover:bg-[#2c2c2e] text-neutral-200 text-[11px] font-medium rounded-full shadow-md flex items-center gap-1.5 backdrop-blur-xl active:scale-95 transition-all cursor-pointer"
-            title="Connection Setup"
+            title="Settings"
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />
-            <span>Offline</span>
+            {connectionFeedback.phase === 'connecting' ? (
+              <>
+                <Loader2 className="w-3 h-3 text-emerald-400 animate-spin" />
+                <span>Connecting...</span>
+              </>
+            ) : (
+              <>
+                <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />
+                <span>
+                  {connectionFeedback.phase === 'blocked-cleartext'
+                    ? 'Local Wi-Fi blocked'
+                    : 'Offline'}
+                </span>
+              </>
+            )}
           </button>
         </div>
       )}
+
+      {/* Subtle Waiting-for-PC Pill on Android / remote join when room has 0 peers */}
+      {isConnected &&
+        !needsPairing &&
+        connectedDevices.length === 0 &&
+        (currentPlatform === 'android' || Boolean(remotePcTarget && !isElectron)) &&
+        !statusToast && (
+          <div className="fixed top-12 left-1/2 -translate-x-1/2 z-40">
+            <button
+              onClick={() => setIsTroubleshootOpen(true)}
+              className="px-2.5 py-0.5 bg-[#1c1c1e]/85 hover:bg-[#2c2c2e] text-neutral-200 text-[11px] font-medium rounded-full shadow-md flex items-center gap-1.5 backdrop-blur-xl active:scale-95 transition-all cursor-pointer"
+              title="Settings"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+              <span>
+                Waiting for PC{sessionId !== 'DEFAULT' ? ` · ${sessionId}` : ''}
+              </span>
+            </button>
+          </div>
+        )}
 
       {/* Compact SwiftUI Toast */}
       {statusToast && (
@@ -1842,6 +2391,7 @@ export default function App() {
           lanIp={lanIp}
           lanPort={lanPort}
           pin={pin}
+          isInternetRoom={isInternetRoom}
           onTextChange={handleTextChange}
           onColorChange={handleColorChange}
           onFontSizeChange={handleFontSizeChange}
@@ -1856,8 +2406,10 @@ export default function App() {
           remoteTypingDevice={remoteTypingDevice}
           sharedFiles={sharedFiles}
           fileTransfers={fileTransfers}
+          savedFiles={savedFiles}
           onAttachFiles={handleAttachFiles}
-          onDownloadFile={handleDownloadFile}
+          onDownloadFile={(file) => handleDownloadFile(file, false)}
+          onOpenFile={handleOpenFile}
           onRemoveFile={handleRemoveFile}
           onCancelTransfer={handleCancelTransfer}
         />
@@ -1884,14 +2436,16 @@ export default function App() {
           remoteTypingDevice={remoteTypingDevice}
           sharedFiles={sharedFiles}
           fileTransfers={fileTransfers}
+          savedFiles={savedFiles}
           onAttachFiles={handleAttachFiles}
-          onDownloadFile={handleDownloadFile}
+          onDownloadFile={(file) => handleDownloadFile(file, false)}
+          onOpenFile={handleOpenFile}
           onRemoveFile={handleRemoveFile}
           onCancelTransfer={handleCancelTransfer}
         />
       )}
 
-      {/* Desktop: Displays pairing QR code (#k= E2EE key), PIN, E2EE controls, connected devices, and Join PC tab */}
+      {/* Desktop: Displays pairing QR code (#k= E2EE key), PIN, E2EE controls, Internet Room mode, connected devices, and Join PC tab */}
       <LanDirectModal
         isOpen={isLanModalOpen}
         onClose={() => setIsLanModalOpen(false)}
@@ -1900,6 +2454,9 @@ export default function App() {
         pin={pin}
         sessionId={sessionId}
         isElectron={isElectron}
+        isConnected={isConnected}
+        cloudRelayUrl={cloudRelayUrl}
+        onStartInternetHost={handleStartInternetHost}
         allIps={allIps}
         onSelectIp={(ip) => {
           setLanIp(ip);
@@ -1908,7 +2465,7 @@ export default function App() {
           showToast(`PC IP switched to ${ip}`, 'info');
         }}
         onRegeneratePin={handleRegeneratePin}
-        onRegenerateRoom={isHostedHttpsBrowser() ? handleRegenerateRoom : undefined}
+        onRegenerateRoom={isInternetRoom ? handleRegenerateRoom : undefined}
         isHostedWeb={isHostedHttpsBrowser()}
         onOpenTroubleshoot={() => setIsTroubleshootOpen(true)}
         connectedClients={connectedDevices.length}
@@ -1923,12 +2480,28 @@ export default function App() {
         onReturnToLocalHost={handleReturnToLocalHost}
       />
 
-      {/* Android: Camera scanner that scans the PC QR code */}
+      {/* Android: Camera scanner with live scan & connection feedback */}
       <QrScannerModal
         isOpen={isScannerOpen}
         onClose={() => setIsScannerOpen(false)}
         onScanSuccess={handleQrScanSuccess}
         onManualConnect={handleQrScanSuccess}
+        connectionFeedback={connectionFeedback}
+        onOpenTroubleshoot={() => setIsTroubleshootOpen(true)}
+        onRetryConnect={() => setWsRetryTrigger((prev) => prev + 1)}
+        soundEnabled={soundEnabled}
+      />
+
+      {/* In-App File Viewer Modal (Photos, Videos, Audio, Text + Open in Device App) */}
+      <FilePreviewModal
+        isOpen={Boolean(previewState)}
+        file={previewState?.file || null}
+        savedRecord={previewState?.file ? savedFiles[previewState.file.id] : null}
+        previewUrl={previewState?.localObjectUrl || null}
+        onClose={closeFilePreview}
+        onOpenOnDevice={handleOpenOnDevice}
+        onRevealInFolder={handleRevealInFolder}
+        onRedownload={(file) => handleDownloadFile(file, true)}
       />
 
       {/* Security Pairing PIN Modal */}
@@ -1940,7 +2513,7 @@ export default function App() {
         targetDeviceName="Windows PC"
       />
 
-      {/* Wi-Fi & LAN Network Diagnostics Modal */}
+      {/* Settings & Network Diagnostics Modal (includes Download Save Location) */}
       <TroubleshootModal
         isOpen={isTroubleshootOpen}
         onClose={() => setIsTroubleshootOpen(false)}
@@ -1971,6 +2544,7 @@ export default function App() {
           setSessionId(resolvedRoom);
           safeStorageSet('clipsync_room', resolvedRoom);
           if (newPin) {
+            pinRef.current = newPin;
             setPin(newPin);
             safeStorageSet('clipsync_pin', newPin);
           }
@@ -1984,7 +2558,7 @@ export default function App() {
           }
           setNeedsPairing(false);
           setWsRetryTrigger((prev) => prev + 1);
-          showToast('Network settings updated', 'success');
+          showToast('Settings updated', 'success');
         }}
         onOpenPrivacy={() => setIsPrivacyOpen(true)}
         appVersion={appVersion}

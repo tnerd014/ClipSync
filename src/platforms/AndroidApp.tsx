@@ -14,10 +14,10 @@ import {
   RotateCcw,
   ExternalLink,
   Lock,
-  HelpCircle,
+  Settings,
   Paperclip
 } from 'lucide-react';
-import { NoteState, StickyColor, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress } from '../types';
+import { NoteState, StickyColor, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { triggerHaptic } from '../utils/device';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
@@ -43,8 +43,10 @@ interface AndroidAppProps {
   remoteTypingDevice?: string | null;
   sharedFiles?: SharedFileOffer[];
   fileTransfers?: Record<string, FileTransferProgress>;
+  savedFiles?: Record<string, SavedFileRecord>;
   onAttachFiles?: (files: FileList | File[]) => void;
   onDownloadFile?: (file: SharedFileOffer) => void;
+  onOpenFile?: (file: SharedFileOffer) => void;
   onRemoveFile?: (fileId: string) => void;
   onCancelTransfer?: (transferId: string) => void;
 }
@@ -67,8 +69,10 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
   remoteTypingDevice,
   sharedFiles = [],
   fileTransfers = {},
+  savedFiles = {},
   onAttachFiles,
   onDownloadFile,
+  onOpenFile,
   onRemoveFile,
   onCancelTransfer,
 }) => {
@@ -206,10 +210,10 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
                 triggerHaptic();
                 onOpenTroubleshoot();
               }}
-              title="Connection"
+              title="Settings"
               className="w-6 h-6 flex items-center justify-center hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/75 hover:text-white transition-all shrink-0 cursor-pointer"
             >
-              <HelpCircle className="w-3 h-3 stroke-[1.8] shrink-0" />
+              <Settings className="w-3 h-3 stroke-[1.8] shrink-0" />
             </button>
           )}
 
@@ -322,7 +326,9 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           <FileAttachmentStrip
             files={sharedFiles}
             transfers={fileTransfers}
+            savedFiles={savedFiles}
             onDownload={onDownloadFile}
+            onOpenFile={onOpenFile}
             onRemove={onRemoveFile}
             onCancelTransfer={onCancelTransfer}
           />

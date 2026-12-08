@@ -45,4 +45,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   snapWindow: (layout) => ipcRenderer.send('window:snap', layout),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
+  getSaveLocation: () => ipcRenderer.invoke('files:get-save-location'),
+  pickSaveFolder: () => ipcRenderer.invoke('files:pick-save-folder'),
+  resetSaveLocation: () => ipcRenderer.invoke('files:reset-save-location'),
+  beginFileSave: (fileName) => ipcRenderer.invoke('files:begin-save', fileName),
+  writeFileChunk: (token, base64Chunk) => ipcRenderer.invoke('files:write-chunk', token, base64Chunk),
+  finishFileSave: (token) => ipcRenderer.invoke('files:finish-save', token),
+  abortFileSave: (token) => ipcRenderer.invoke('files:abort-save', token),
+  openSavedFile: (savedId) => ipcRenderer.invoke('files:open-saved', savedId),
+  revealSavedFile: (savedId) => ipcRenderer.invoke('files:reveal-saved', savedId),
+  checkSavedFile: (savedId) => ipcRenderer.invoke('files:check-saved', savedId),
 });
+

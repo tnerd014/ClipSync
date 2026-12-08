@@ -19,8 +19,10 @@ import {
   LayoutTemplate,
   Paperclip,
   Upload,
+  Globe,
+  Settings,
 } from 'lucide-react';
-import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress } from '../types';
+import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 
@@ -49,16 +51,20 @@ interface WindowsAppProps {
   onOpenTroubleshoot?: () => void;
   sharedFiles?: SharedFileOffer[];
   fileTransfers?: Record<string, FileTransferProgress>;
+  savedFiles?: Record<string, SavedFileRecord>;
   onAttachFiles?: (files: FileList | File[]) => void;
   onDownloadFile?: (file: SharedFileOffer) => void;
+  onOpenFile?: (file: SharedFileOffer) => void;
   onRemoveFile?: (fileId: string) => void;
   onCancelTransfer?: (transferId: string) => void;
+  isInternetRoom?: boolean;
 }
 
 export const WindowsApp: React.FC<WindowsAppProps> = ({
   note,
   history,
   connectedDevices,
+  sessionId,
   pin,
   lanIp,
   lanPort,
@@ -70,12 +76,16 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   onClearHistory,
   onNewNote,
   onOpenLanModal,
+  onOpenTroubleshoot,
   sharedFiles = [],
   fileTransfers = {},
+  savedFiles = {},
   onAttachFiles,
   onDownloadFile,
+  onOpenFile,
   onRemoveFile,
   onCancelTransfer,
+  isInternetRoom = false,
 }) => {
   const [copied, setCopied] = useState(false);
   const [pasted, setPasted] = useState(false);
@@ -270,8 +280,11 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
     minute: '2-digit',
   })}`;
 
-  const displayLanLabel =
-    lanIp && lanIp !== '127.0.0.1' && lanIp !== 'localhost'
+  const displayLanLabel = isInternetRoom
+    ? sessionId && sessionId !== 'DEFAULT'
+      ? sessionId
+      : 'Internet'
+    : lanIp && lanIp !== '127.0.0.1' && lanIp !== 'localhost'
       ? lanIp
       : 'LAN Sync';
 
@@ -296,12 +309,20 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
         >
           <button
             onClick={onOpenLanModal}
-            title={`LAN: ${lanIp}:${lanPort} | PIN: ${pin}`}
+            title={
+              isInternetRoom
+                ? `Internet Room: ${sessionId} | PIN: ${pin}`
+                : `LAN: ${lanIp}:${lanPort} | PIN: ${pin}`
+            }
             className={`flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/95 text-[11px] font-medium tracking-tight transition-all cursor-pointer ${
-              isWidgetMode ? 'w-6 h-6 p-0' : 'px-2.5 py-0.5 max-w-[130px]'
+              isWidgetMode ? 'w-6 h-6 p-0' : 'px-2.5 py-0.5 max-w-[135px]'
             }`}
           >
-            <QrCode className="w-3 h-3 text-[#faf3e0]/80 stroke-[1.8] shrink-0" />
+            {isInternetRoom ? (
+              <Globe className="w-3 h-3 text-sky-300 stroke-[1.9] shrink-0" />
+            ) : (
+              <QrCode className="w-3 h-3 text-[#faf3e0]/80 stroke-[1.8] shrink-0" />
+            )}
             {!isWidgetMode && (
               <span className="font-mono text-[11px] truncate">{displayLanLabel}</span>
             )}
@@ -381,6 +402,16 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             >
               <LayoutTemplate className="w-3 h-3 stroke-[1.8]" />
             </button>
+
+            {onOpenTroubleshoot && !isWidgetMode && (
+              <button
+                onClick={onOpenTroubleshoot}
+                title="Settings & Downloads"
+                className="w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 text-[#faf3e0]/75 hover:text-white hover:bg-white/10"
+              >
+                <Settings className="w-3 h-3 stroke-[1.8]" />
+              </button>
+            )}
           </div>
 
           {!isElectron && !isWidgetMode && (
@@ -540,7 +571,9 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           <FileAttachmentStrip
             files={sharedFiles}
             transfers={fileTransfers}
+            savedFiles={savedFiles}
             onDownload={onDownloadFile}
+            onOpenFile={onOpenFile}
             onRemove={onRemoveFile}
             onCancelTransfer={onCancelTransfer}
           />

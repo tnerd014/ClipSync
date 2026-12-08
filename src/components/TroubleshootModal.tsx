@@ -7,7 +7,16 @@ import {
   Eye,
   EyeOff,
   ArrowDownToLine,
+  FolderOpen,
+  RotateCcw,
 } from 'lucide-react';
+import { SaveLocationInfo } from '../types';
+import {
+  getEffectiveSaveLocation,
+  pickNativeSaveFolder,
+  resetNativeSaveLocation,
+  setAndroidSavePreset,
+} from '../utils/p2pFiles';
 import {
   IS_PLAY_STORE_BUILD,
   UpdateCheckResult,
@@ -123,6 +132,32 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   );
   const [showRepoInput, setShowRepoInput] = useState(false);
   const [repoInput, setRepoInput] = useState('');
+  const [saveLocation, setSaveLocation] = useState<SaveLocationInfo>({
+    mode: 'browser',
+    label: 'Downloads',
+    isCustom: false,
+    canChange: false,
+  });
+  const [pickingFolder, setPickingFolder] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    getEffectiveSaveLocation().then((info) => {
+      if (active) setSaveLocation(info);
+    });
+    const onNativeFolderChanged = () => {
+      setPickingFolder(false);
+      getEffectiveSaveLocation().then((info) => {
+        if (active) setSaveLocation(info);
+      });
+    };
+    window.addEventListener('notejotter:save-location-changed', onNativeFolderChanged);
+    return () => {
+      active = false;
+      window.removeEventListener('notejotter:save-location-changed', onNativeFolderChanged);
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -250,7 +285,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       >
         <div className="flex items-center justify-center gap-1.5">
           <span className="text-xs font-semibold text-neutral-200 tracking-tight">
-            Connection
+            Settings
           </span>
           {e2eeEnabled && <Lock className="w-3 h-3 text-emerald-400" />}
         </div>
@@ -381,6 +416,113 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
             </button>
           </div>
         </form>
+
+        {/* Download Save Location (Default: Downloads on mobile & desktop) */}
+        <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+          <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
+            <span className="inline-flex items-center gap-1">
+              <FolderOpen className="w-2.5 h-2.5 text-emerald-400" />
+              <span>Save files to</span>
+            </span>
+            {saveLocation.canChange && (saveLocation.isCustom || saveLocation.mode === 'subfolder') && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const reset = await resetNativeSaveLocation();
+                  if (reset) setSaveLocation(reset);
+                }}
+                className="inline-flex items-center gap-0.5 text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                <span>Default</span>
+              </button>
+            )}
+          </div>
+
+          {saveLocation.presets && saveLocation.canChange ? (
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-2 gap-1 p-0.5 bg-white/[0.06] rounded-xl">
+                {saveLocation.presets.map((preset) => {
+                  const isActive =
+                    (preset.id === 'downloads' && saveLocation.mode === 'default') ||
+                    (preset.id === 'downloads_notejotter' && saveLocation.mode === 'subfolder');
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={async () => {
+                        const updated = await setAndroidSavePreset(preset.id);
+                        if (updated) setSaveLocation(updated);
+                      }}
+                      className={`py-1 px-1.5 rounded-lg text-[10px] font-medium truncate transition-all cursor-pointer ${
+                        isActive
+                          ? 'bg-white/18 text-white shadow-sm'
+                          : 'text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      {preset.id === 'downloads' ? 'Downloads' : 'NoteJotter'}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center justify-between gap-1.5 bg-white/[0.07] rounded-xl px-2.5 py-1.5">
+                <span
+                  className="text-[10px] font-mono text-neutral-200 truncate min-w-0 flex-1"
+                  title={saveLocation.label}
+                >
+                  {saveLocation.label}
+                </span>
+                <button
+                  type="button"
+                  disabled={pickingFolder}
+                  onClick={async () => {
+                    setPickingFolder(true);
+                    const updated = await pickNativeSaveFolder();
+                    if (updated) {
+                      setSaveLocation(updated);
+                      setPickingFolder(false);
+                    } else {
+                      setTimeout(() => setPickingFolder(false), 1500);
+                    }
+                  }}
+                  className="px-2 py-0.5 rounded-md bg-white/12 hover:bg-white/22 active:scale-95 text-[10px] font-medium text-white shrink-0 transition-all cursor-pointer"
+                >
+                  {pickingFolder ? 'Opening...' : 'Choose'}
+                </button>
+              </div>
+            </div>
+          ) : saveLocation.canChange ? (
+            <div className="flex items-center justify-between gap-1.5 bg-white/[0.07] rounded-xl px-2.5 py-1.5">
+              <span
+                className="text-[10px] font-mono text-neutral-200 truncate min-w-0 flex-1"
+                title={saveLocation.fullPath || saveLocation.label}
+              >
+                {saveLocation.label}
+              </span>
+              <button
+                type="button"
+                disabled={pickingFolder}
+                onClick={async () => {
+                  setPickingFolder(true);
+                  const updated = await pickNativeSaveFolder();
+                  if (updated) setSaveLocation(updated);
+                  setPickingFolder(false);
+                }}
+                className="px-2 py-0.5 rounded-md bg-white/12 hover:bg-white/22 active:scale-95 text-[10px] font-medium text-white shrink-0 transition-all cursor-pointer"
+              >
+                {pickingFolder ? '...' : 'Change'}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-1.5 bg-white/[0.05] rounded-xl px-2.5 py-1.5">
+              <span className="text-[10px] font-mono text-neutral-300 truncate">
+                Downloads
+              </span>
+              <span className="text-[9px] text-neutral-500 shrink-0">Browser default</span>
+            </div>
+          )}
+        </div>
 
         {/* Manual Update Checker (Windows PC & direct GitHub APK only — stripped on Play Store AAB) */}
         {!IS_PLAY_STORE_BUILD && onCheckForUpdates && (

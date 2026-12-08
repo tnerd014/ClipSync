@@ -1,6 +1,6 @@
 // Electron Main Process for Windows Sticky Notes (Serverless LAN Sync)
 // Zero cloud servers, zero cloud databases
-const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, dialog } = require('electron');
 const path = require('path');
 const os = require('os');
 const http = require('http');
@@ -22,6 +22,156 @@ const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const sessions = new Map();
 const clients = new Map(); // ws -> clientMeta
 const pinRateLimits = new Map(); // ip -> { failedCount, lockedUntil, lastAttempt }
+
+// Direct P2P file saving & registered file viewer state
+const MAX_ACTIVE_FILE_SAVES = 4;
+const MAX_FILE_CHUNK_B64_LEN = 1024 * 1024;
+const MAX_SAVED_FILE_RECORDS = 200;
+const EXECUTABLE_EXTENSIONS = new Set([
+  '.exe', '.msi', '.bat', '.cmd', '.com', '.ps1', '.vbs', '.vbe', '.js', '.jse',
+  '.wsf', '.wsh', '.scr', '.pif', '.cpl', '.hta', '.reg', '.lnk', '.sh', '.app',
+]);
+const pendingFileSaves = new Map(); // token -> { stream, targetPath, fileName, folderLabel }
+const savedFileRegistry = new Map(); // savedId -> { path, fileName, folderLabel, savedAt }
+
+function getSettingsFilePath() {
+  return path.join(app.getPath('userData'), 'notejotter-settings.json');
+}
+
+function getSavedRegistryFilePath() {
+  return path.join(app.getPath('userData'), 'notejotter-saved-files.json');
+}
+
+function readDesktopSettings() {
+  try {
+    const raw = fs.readFileSync(getSettingsFilePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeDesktopSettings(next) {
+  try {
+    fs.writeFileSync(getSettingsFilePath(), JSON.stringify(next, null, 2), 'utf8');
+  } catch {}
+}
+
+function loadSavedFileRegistry() {
+  try {
+    const raw = fs.readFileSync(getSavedRegistryFilePath(), 'utf8');
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (item && typeof item.id === 'string' && typeof item.path === 'string') {
+        savedFileRegistry.set(item.id, {
+          path: item.path,
+          fileName: String(item.fileName || path.basename(item.path)),
+          folderLabel: String(item.folderLabel || 'Downloads'),
+          savedAt: Number(item.savedAt || Date.now()),
+        });
+      }
+    }
+  } catch {}
+}
+
+function persistSavedFileRegistry() {
+  try {
+    const entries = Array.from(savedFileRegistry.entries())
+      .sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0))
+      .slice(0, MAX_SAVED_FILE_RECORDS);
+    savedFileRegistry.clear();
+    const arr = [];
+    for (const [id, meta] of entries) {
+      savedFileRegistry.set(id, meta);
+      arr.push({ id, ...meta });
+    }
+    fs.writeFileSync(getSavedRegistryFilePath(), JSON.stringify(arr, null, 2), 'utf8');
+  } catch {}
+}
+
+function formatFolderLabel(dirPath, isCustom) {
+  if (!isCustom) return 'Downloads';
+  const base = path.basename(dirPath);
+  const parent = path.basename(path.dirname(dirPath));
+  if (parent && base && parent !== path.parse(dirPath).root) {
+    return `${parent}/${base}`;
+  }
+  return base || dirPath;
+}
+
+function getEffectiveDownloadDir() {
+  const defaultDir = app.getPath('downloads');
+  const settings = readDesktopSettings();
+  const customDir = typeof settings.downloadDir === 'string' ? settings.downloadDir.trim() : '';
+  if (customDir) {
+    try {
+      const resolved = path.resolve(customDir);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        return {
+          dir: resolved,
+          label: formatFolderLabel(resolved, true),
+          isCustom: true,
+        };
+      }
+    } catch {}
+  }
+  return {
+    dir: path.resolve(defaultDir),
+    label: 'Downloads',
+    isCustom: false,
+  };
+}
+
+function sanitizeDesktopFilename(raw) {
+  const cleaned = String(raw || '')
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '')
+    .replace(/[\\/]+/g, '_')
+    .replace(/\.\.+/g, '.')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 140);
+  return cleaned || 'shared-file.bin';
+}
+
+function resolveUniqueTargetPath(dirPath, safeName) {
+  const resolvedDir = path.resolve(dirPath);
+  const parsed = path.parse(safeName);
+  const base = parsed.name || 'shared-file';
+  const ext = parsed.ext || '';
+  for (let i = 0; i < 500; i++) {
+    const candidateName = i === 0 ? safeName : `${base} (${i})${ext}`;
+    const candidatePath = path.resolve(resolvedDir, candidateName);
+    if (!candidatePath.startsWith(resolvedDir + path.sep)) {
+      throw new Error('Invalid destination path');
+    }
+    if (!fs.existsSync(candidatePath)) {
+      return { targetPath: candidatePath, fileName: candidateName };
+    }
+  }
+  const fallbackName = `${base}_${Date.now()}${ext}`;
+  const fallbackPath = path.resolve(resolvedDir, fallbackName);
+  if (!fallbackPath.startsWith(resolvedDir + path.sep)) {
+    throw new Error('Invalid destination path');
+  }
+  return { targetPath: fallbackPath, fileName: fallbackName };
+}
+
+function abortDesktopFileSave(token) {
+  if (!token) return;
+  const entry = pendingFileSaves.get(token);
+  if (!entry) return;
+  pendingFileSaves.delete(token);
+  try {
+    entry.stream.destroy();
+  } catch {}
+  try {
+    if (fs.existsSync(entry.targetPath)) {
+      fs.unlinkSync(entry.targetPath);
+    }
+  } catch {}
+}
 
 function generatePin() {
   return String(crypto.randomInt(1000, 10000));
@@ -393,15 +543,24 @@ function startEmbeddedLanServer() {
                 session.note = {
                   ...session.note,
                   content: msg.note.content,
-                  updatedAt: incomingTime || Date.now(),
+                  updatedAt: Math.min(incomingTime || Date.now(), Date.now() + 5000),
                   updatedBy: msg.deviceName || 'Device',
                   rev: Math.max(session.note.rev || 1, msg.note.rev || 1),
                   isDefault: false,
                 };
+                broadcastToSession(currentSessionId, {
+                  type: 'text:update',
+                  content: session.note.content,
+                  rev: session.note.rev,
+                  updatedAt: session.note.updatedAt,
+                  updatedBy: session.note.updatedBy,
+                  senderDeviceId: msg.deviceId || '',
+                }, ws);
               }
             } else if (incomingText && incomingText !== existingText) {
+              const clampedIncoming = Math.min(incomingTime || 0, Date.now() + 5000);
               // Both devices have different non-empty notes: keep the newer one on the pad and archive the older one to history!
-              if (incomingTime > existingTime) {
+              if (clampedIncoming > existingTime) {
                 const archivedOld = {
                   id: `clip-${Date.now()}-arch`,
                   content: existingText,
@@ -415,16 +574,24 @@ function startEmbeddedLanServer() {
                 session.note = {
                   ...session.note,
                   content: msg.note.content,
-                  updatedAt: incomingTime,
+                  updatedAt: clampedIncoming,
                   updatedBy: msg.deviceName || 'Phone',
-                  rev: (session.note.rev || 1) + 1,
+                  rev: Math.max(session.note.rev || 1, msg.note.rev || 1) + 1,
                   isDefault: false,
                 };
+                broadcastToSession(currentSessionId, {
+                  type: 'text:update',
+                  content: session.note.content,
+                  rev: session.note.rev,
+                  updatedAt: session.note.updatedAt,
+                  updatedBy: session.note.updatedBy,
+                  senderDeviceId: msg.deviceId || '',
+                }, ws);
               } else {
                 const archivedIncoming = {
                   id: `clip-${Date.now()}-arch`,
                   content: incomingText,
-                  timestamp: incomingTime || Date.now() - 1000,
+                  timestamp: clampedIncoming || Date.now() - 1000,
                   device: msg.deviceName || 'Phone',
                   deviceType: msg.deviceType || 'mobile',
                 };
@@ -1056,6 +1223,175 @@ function createWindow(options = {}) {
       }
     });
 
+    // Direct P2P file save location, chunked writer, and safe saved-file viewer
+    ipcMain.handle('files:get-save-location', () => {
+      const info = getEffectiveDownloadDir();
+      return { path: info.dir, label: info.label, isCustom: info.isCustom };
+    });
+
+    ipcMain.handle('files:pick-save-folder', async () => {
+      const current = getEffectiveDownloadDir();
+      const result = await dialog.showOpenDialog(mainWindow || undefined, {
+        title: 'Choose Download Folder',
+        defaultPath: current.dir,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { canceled: true, path: current.dir, label: current.label, isCustom: current.isCustom };
+      }
+      const chosen = path.resolve(result.filePaths[0]);
+      const defaultDir = path.resolve(app.getPath('downloads'));
+      const settings = readDesktopSettings();
+      if (chosen.toLowerCase() === defaultDir.toLowerCase()) {
+        delete settings.downloadDir;
+        writeDesktopSettings(settings);
+        return { canceled: false, path: defaultDir, label: 'Downloads', isCustom: false };
+      }
+      settings.downloadDir = chosen;
+      writeDesktopSettings(settings);
+      return {
+        canceled: false,
+        path: chosen,
+        label: formatFolderLabel(chosen, true),
+        isCustom: true,
+      };
+    });
+
+    ipcMain.handle('files:reset-save-location', () => {
+      const settings = readDesktopSettings();
+      delete settings.downloadDir;
+      writeDesktopSettings(settings);
+      const info = getEffectiveDownloadDir();
+      return { path: info.dir, label: info.label, isCustom: info.isCustom };
+    });
+
+    ipcMain.handle('files:begin-save', (e, rawFileName) => {
+      if (pendingFileSaves.size >= MAX_ACTIVE_FILE_SAVES) {
+        return { ok: false, reason: 'Too many simultaneous downloads' };
+      }
+      try {
+        const { dir, label } = getEffectiveDownloadDir();
+        fs.mkdirSync(dir, { recursive: true });
+        const safeName = sanitizeDesktopFilename(rawFileName);
+        const { targetPath, fileName } = resolveUniqueTargetPath(dir, safeName);
+        const stream = fs.createWriteStream(targetPath, { flags: 'wx' });
+        const token = crypto.randomUUID();
+        pendingFileSaves.set(token, { stream, targetPath, fileName, folderLabel: label });
+        return { ok: true, token, fileName, folderLabel: label };
+      } catch {
+        return { ok: false, reason: 'Could not create destination file' };
+      }
+    });
+
+    ipcMain.handle('files:write-chunk', (e, token, base64Chunk) => {
+      if (
+        typeof token !== 'string' ||
+        typeof base64Chunk !== 'string' ||
+        base64Chunk.length > MAX_FILE_CHUNK_B64_LEN
+      ) {
+        return false;
+      }
+      const entry = pendingFileSaves.get(token);
+      if (!entry) return false;
+      return new Promise((resolve) => {
+        try {
+          const buf = Buffer.from(base64Chunk, 'base64');
+          const ok = entry.stream.write(buf);
+          if (ok) {
+            resolve(true);
+          } else {
+            entry.stream.once('drain', () => resolve(true));
+            entry.stream.once('error', () => {
+              abortDesktopFileSave(token);
+              resolve(false);
+            });
+          }
+        } catch {
+          abortDesktopFileSave(token);
+          resolve(false);
+        }
+      });
+    });
+
+    ipcMain.handle('files:finish-save', (e, token) => {
+      if (typeof token !== 'string') return { ok: false };
+      const entry = pendingFileSaves.get(token);
+      if (!entry) return { ok: false };
+      pendingFileSaves.delete(token);
+      return new Promise((resolve) => {
+        entry.stream.on('error', () => {
+          try {
+            if (fs.existsSync(entry.targetPath)) fs.unlinkSync(entry.targetPath);
+          } catch {}
+          resolve({ ok: false });
+        });
+        entry.stream.end(() => {
+          const savedId = crypto.randomUUID();
+          savedFileRegistry.set(savedId, {
+            path: entry.targetPath,
+            fileName: entry.fileName,
+            folderLabel: entry.folderLabel,
+            savedAt: Date.now(),
+          });
+          persistSavedFileRegistry();
+          resolve({
+            ok: true,
+            savedId,
+            fileName: entry.fileName,
+            folderLabel: entry.folderLabel,
+          });
+        });
+      });
+    });
+
+    ipcMain.handle('files:abort-save', (e, token) => {
+      if (typeof token === 'string') {
+        abortDesktopFileSave(token);
+      }
+    });
+
+    ipcMain.handle('files:check-saved', (e, savedId) => {
+      if (typeof savedId !== 'string') return { exists: false };
+      const record = savedFileRegistry.get(savedId);
+      if (!record) return { exists: false };
+      try {
+        return { exists: fs.existsSync(record.path) };
+      } catch {
+        return { exists: false };
+      }
+    });
+
+    ipcMain.handle('files:open-saved', async (e, savedId) => {
+      if (typeof savedId !== 'string') return { ok: false, reason: 'File reference missing' };
+      const record = savedFileRegistry.get(savedId);
+      if (!record) return { ok: false, missing: true, reason: 'File record unavailable' };
+      if (!fs.existsSync(record.path)) {
+        savedFileRegistry.delete(savedId);
+        persistSavedFileRegistry();
+        return { ok: false, missing: true, reason: 'File was moved or deleted' };
+      }
+      const ext = path.extname(record.path).toLowerCase();
+      if (EXECUTABLE_EXTENSIONS.has(ext)) {
+        shell.showItemInFolder(record.path);
+        return { ok: true, revealedOnly: true };
+      }
+      const errMsg = await shell.openPath(record.path);
+      if (errMsg) {
+        return { ok: false, reason: errMsg };
+      }
+      return { ok: true };
+    });
+
+    ipcMain.handle('files:reveal-saved', (e, savedId) => {
+      if (typeof savedId !== 'string') return { ok: false, reason: 'File reference missing' };
+      const record = savedFileRegistry.get(savedId);
+      if (!record || !fs.existsSync(record.path)) {
+        return { ok: false, missing: true, reason: 'File was moved or deleted' };
+      }
+      shell.showItemInFolder(record.path);
+      return { ok: true };
+    });
+
     // Broadcast to all connected Android devices
     ipcMain.on('lan:broadcast', (e, payload) => {
       const currentSessionId = (payload.sessionId || 'DEFAULT').trim().toUpperCase();
@@ -1114,6 +1450,7 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
+    loadSavedFileRegistry();
     startEmbeddedLanServer();
     createWindow();
     createTray();
@@ -1144,6 +1481,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  for (const token of Array.from(pendingFileSaves.keys())) {
+    abortDesktopFileSave(token);
+  }
   try {
     globalShortcut.unregisterAll();
   } catch {}

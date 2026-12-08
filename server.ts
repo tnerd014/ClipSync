@@ -533,11 +533,15 @@ async function startServer() {
             isHost,
           });
 
-          // 1. Smart Active Note Resolution on Handshake
+          // 1. Smart Active Note Resolution on Handshake (with clock-skew clamp & peer broadcast)
+          let noteChangedOnJoin = false;
+          let historyChangedOnJoin = false;
+          const nowMs = Date.now();
           if (msg.note && typeof msg.note.content === 'string') {
             const incomingText = msg.note.content.trim();
             const existingText = (session.note.content || '').trim();
-            const incomingTime = msg.note.updatedAt || 0;
+            const rawIncomingTime = Number(msg.note.updatedAt) || 0;
+            const incomingTime = rawIncomingTime > 0 ? Math.min(rawIncomingTime, nowMs + 5000) : 0;
             const existingTime = session.note.updatedAt || 0;
 
             if (session.note.isDefault || !existingText) {
@@ -545,42 +549,46 @@ async function startServer() {
                 session.note = {
                   ...session.note,
                   content: msg.note.content,
-                  updatedAt: incomingTime || Date.now(),
+                  updatedAt: incomingTime || nowMs,
                   updatedBy: msg.deviceName || 'Device',
                   rev: Math.max(session.note.rev || 1, msg.note.rev || 1),
                   isDefault: false,
                 };
+                noteChangedOnJoin = true;
               }
             } else if (incomingText && incomingText !== existingText) {
               if (incomingTime > existingTime) {
                 const archivedOld: ClipItem = {
-                  id: `clip-${Date.now()}-arch`,
+                  id: `clip-${nowMs}-arch`,
                   content: existingText,
-                  timestamp: existingTime || Date.now() - 1000,
+                  timestamp: existingTime || nowMs - 1000,
                   device: session.note.updatedBy || 'PC',
                   deviceType: 'desktop',
                 };
                 if (!session.history.some((c) => c.content.trim() === existingText)) {
                   session.history = [archivedOld, ...session.history].slice(0, 50);
+                  historyChangedOnJoin = true;
                 }
                 session.note = {
                   ...session.note,
                   content: msg.note.content,
                   updatedAt: incomingTime,
                   updatedBy: msg.deviceName || 'Phone',
-                  rev: (session.note.rev || 1) + 1,
+                  rev: Math.max(session.note.rev || 1, msg.note.rev || 1) + 1,
                   isDefault: false,
                 };
+                noteChangedOnJoin = true;
               } else {
                 const archivedIncoming: ClipItem = {
-                  id: `clip-${Date.now()}-arch`,
+                  id: `clip-${nowMs}-arch`,
                   content: incomingText,
-                  timestamp: incomingTime || Date.now() - 1000,
+                  timestamp: incomingTime || nowMs - 1000,
                   device: msg.deviceName || 'Phone',
                   deviceType: msg.deviceType || 'mobile',
                 };
                 if (!session.history.some((c) => c.content.trim() === incomingText)) {
                   session.history = [archivedIncoming, ...session.history].slice(0, 50);
+                  historyChangedOnJoin = true;
                 }
               }
             }
@@ -589,6 +597,7 @@ async function startServer() {
           // 2. 2-Way History Merge with Tombstone Filtering
           if (Array.isArray(msg.history) && msg.history.length > 0) {
             const combined = [...session.history];
+            const prevLen = combined.length;
             for (const incomingClip of msg.history) {
               if (!incomingClip || !incomingClip.content) continue;
               const cleanContent = incomingClip.content.trim();
@@ -603,7 +612,28 @@ async function startServer() {
             }
             combined.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
             session.history = combined.slice(0, 50);
+            if (combined.length !== prevLen) {
+              historyChangedOnJoin = true;
+            }
+          }
 
+          // Keep already-connected peers in lockstep when a joining device updates the room note or history
+          if (noteChangedOnJoin && roomClientCount > 0) {
+            broadcastToSession(
+              currentSessionId,
+              {
+                type: 'text:update',
+                content: session.note.content,
+                rev: session.note.rev,
+                updatedAt: session.note.updatedAt,
+                updatedBy: session.note.updatedBy,
+                senderDeviceId: incomingDeviceId,
+              },
+              ws
+            );
+          }
+
+          if (historyChangedOnJoin && roomClientCount > 0) {
             broadcastToSession(
               currentSessionId,
               {
@@ -614,6 +644,7 @@ async function startServer() {
             );
           }
 
+          const allRoomClients = getSessionClients(currentSessionId);
           ws.send(
             JSON.stringify({
               type: 'sync',
@@ -622,13 +653,15 @@ async function startServer() {
               note: session.note,
               history: session.history,
               files: session.files,
-              clients: getSessionClients(currentSessionId),
+              clients: allRoomClients,
+              isHost,
+              roomCreated: isInitialHostClaim,
             })
           );
 
           broadcastToSession(currentSessionId, {
             type: 'presence',
-            clients: getSessionClients(currentSessionId),
+            clients: allRoomClients,
             event: 'joined',
             deviceName: msg.deviceName,
           });

@@ -11815,12 +11815,240 @@ var MAX_BUFFERED_AMOUNT = 2097152;
 var LOW_BUFFERED_THRESHOLD = 524288;
 var HANDSHAKE_TIMEOUT_MS = 18e3;
 var DISK_STREAM_THRESHOLD = 157286400;
+var MAX_IN_APP_PREVIEW_BYTES = 62914560;
 var RTC_CONFIG = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
 function getAndroidFileBridge() {
 	if (typeof window === "undefined") return null;
 	const bridge = window.NoteJotterFiles;
 	if (bridge && typeof bridge.beginSave === "function" && typeof bridge.writeChunk === "function" && typeof bridge.finishSave === "function" && typeof bridge.abortSave === "function") return bridge;
 	return null;
+}
+function getElectronFileBridge() {
+	if (typeof window === "undefined") return null;
+	const api = window.electronAPI;
+	if (api && api.isElectron && typeof api.beginFileSave === "function" && typeof api.writeFileChunk === "function" && typeof api.finishFileSave === "function" && typeof api.abortFileSave === "function") return api;
+	return null;
+}
+function extractExt(name) {
+	const clean = (name || "").trim().toLowerCase();
+	const dot = clean.lastIndexOf(".");
+	if (dot <= 0 || dot >= clean.length - 1) return "";
+	return clean.slice(dot + 1);
+}
+function inferPreviewKind(mime, name) {
+	const lowerMime = (mime || "").trim().toLowerCase().split(";")[0];
+	const ext = extractExt(name);
+	if (lowerMime === "image/jpeg" || lowerMime === "image/jpg" || lowerMime === "image/png" || lowerMime === "image/gif" || lowerMime === "image/webp" || lowerMime === "image/bmp" || lowerMime === "image/avif" || /^(jpe?g|png|gif|webp|bmp|avif|ico)$/.test(ext)) return "image";
+	if (lowerMime.startsWith("video/") || /^(mp4|m4v|webm|mov|ogv|3gp|mkv)$/.test(ext)) return "video";
+	if (lowerMime.startsWith("audio/") || /^(mp3|wav|m4a|aac|ogg|opus|flac)$/.test(ext)) return "audio";
+	if (lowerMime === "application/pdf" || ext === "pdf") return "pdf";
+	if (lowerMime === "text/plain" || lowerMime === "text/markdown" || lowerMime === "text/csv" || lowerMime === "application/json" || /^(txt|md|markdown|json|csv|log|yml|yaml|ini|xml|ts|tsx|js|jsx|py|java|css|sql|env)$/.test(ext)) return "text";
+	return "other";
+}
+function getSafePreviewMime(mime, name) {
+	const ext = extractExt(name);
+	const extMap = {
+		jpg: "image/jpeg",
+		jpeg: "image/jpeg",
+		png: "image/png",
+		gif: "image/gif",
+		webp: "image/webp",
+		bmp: "image/bmp",
+		avif: "image/avif",
+		ico: "image/x-icon",
+		mp4: "video/mp4",
+		m4v: "video/mp4",
+		webm: "video/webm",
+		mov: "video/quicktime",
+		ogv: "video/ogg",
+		"3gp": "video/3gpp",
+		mkv: "video/x-matroska",
+		mp3: "audio/mpeg",
+		wav: "audio/wav",
+		m4a: "audio/mp4",
+		aac: "audio/aac",
+		ogg: "audio/ogg",
+		opus: "audio/opus",
+		flac: "audio/flac",
+		pdf: "application/pdf",
+		txt: "text/plain; charset=utf-8",
+		md: "text/plain; charset=utf-8",
+		markdown: "text/plain; charset=utf-8",
+		csv: "text/plain; charset=utf-8",
+		log: "text/plain; charset=utf-8",
+		json: "text/plain; charset=utf-8",
+		yml: "text/plain; charset=utf-8",
+		yaml: "text/plain; charset=utf-8",
+		xml: "text/plain; charset=utf-8"
+	};
+	if (extMap[ext]) return extMap[ext];
+	const lower = (mime || "").trim().toLowerCase().split(";")[0];
+	if (lower && lower !== "application/octet-stream" && lower !== "text/html" && lower !== "application/xhtml+xml" && lower !== "image/svg+xml" && lower !== "text/javascript" && lower !== "application/javascript") {
+		if (lower.startsWith("text/")) return "text/plain; charset=utf-8";
+		return lower;
+	}
+	return "application/octet-stream";
+}
+var ANDROID_PRESETS = [{
+	id: "downloads",
+	label: "Downloads"
+}, {
+	id: "downloads_notejotter",
+	label: "Downloads/NoteJotter"
+}];
+function parseAndroidLocationJson(raw) {
+	try {
+		const parsed = JSON.parse(raw);
+		const mode = parsed.mode === "custom" ? "custom" : parsed.mode === "subfolder" ? "subfolder" : "default";
+		return {
+			mode,
+			label: typeof parsed.label === "string" && parsed.label ? parsed.label : "Downloads",
+			isCustom: Boolean(parsed.isCustom || mode === "custom"),
+			canChange: true,
+			presets: ANDROID_PRESETS
+		};
+	} catch {
+		return {
+			mode: "default",
+			label: "Downloads",
+			isCustom: false,
+			canChange: true,
+			presets: ANDROID_PRESETS
+		};
+	}
+}
+async function getEffectiveSaveLocation() {
+	const androidBridge = getAndroidFileBridge();
+	if (androidBridge?.getSaveLocation) try {
+		return parseAndroidLocationJson(androidBridge.getSaveLocation());
+	} catch {}
+	const electronBridge = getElectronFileBridge();
+	if (electronBridge?.getSaveLocation) try {
+		const info = await electronBridge.getSaveLocation();
+		return {
+			mode: info.isCustom ? "custom" : "default",
+			label: info.label || "Downloads",
+			fullPath: info.path,
+			isCustom: Boolean(info.isCustom),
+			canChange: true
+		};
+	} catch {}
+	return {
+		mode: "browser",
+		label: "Downloads",
+		isCustom: false,
+		canChange: false
+	};
+}
+async function setAndroidSavePreset(preset) {
+	const androidBridge = getAndroidFileBridge();
+	if (!androidBridge?.setSavePreset) return null;
+	try {
+		return parseAndroidLocationJson(androidBridge.setSavePreset(preset));
+	} catch {
+		return null;
+	}
+}
+async function pickNativeSaveFolder() {
+	const androidBridge = getAndroidFileBridge();
+	if (androidBridge?.pickSaveFolder) {
+		try {
+			androidBridge.pickSaveFolder();
+		} catch {}
+		return null;
+	}
+	const electronBridge = getElectronFileBridge();
+	if (electronBridge?.pickSaveFolder) try {
+		const res = await electronBridge.pickSaveFolder();
+		if (!res || res.canceled) return null;
+		return {
+			mode: res.isCustom ? "custom" : "default",
+			label: res.label || "Downloads",
+			fullPath: res.path,
+			isCustom: Boolean(res.isCustom),
+			canChange: true
+		};
+	} catch {
+		return null;
+	}
+	return null;
+}
+async function resetNativeSaveLocation() {
+	const androidBridge = getAndroidFileBridge();
+	if (androidBridge?.resetSaveLocation) try {
+		return parseAndroidLocationJson(androidBridge.resetSaveLocation());
+	} catch {
+		return null;
+	}
+	const electronBridge = getElectronFileBridge();
+	if (electronBridge?.resetSaveLocation) try {
+		const res = await electronBridge.resetSaveLocation();
+		return {
+			mode: "default",
+			label: res.label || "Downloads",
+			fullPath: res.path,
+			isCustom: false,
+			canChange: true
+		};
+	} catch {
+		return null;
+	}
+	return null;
+}
+async function openNativeSavedFile(record) {
+	const androidBridge = getAndroidFileBridge();
+	if (record.androidUri && androidBridge?.openSavedFile) try {
+		const raw = androidBridge.openSavedFile(record.androidUri, sanitizeFilename(record.name), record.mime || "");
+		const parsed = JSON.parse(raw);
+		return {
+			ok: Boolean(parsed.ok),
+			missing: Boolean(parsed.missing),
+			reason: typeof parsed.reason === "string" ? parsed.reason : void 0
+		};
+	} catch {
+		return {
+			ok: false,
+			reason: "Could not open file on device"
+		};
+	}
+	const electronBridge = getElectronFileBridge();
+	if (record.electronSavedId && electronBridge?.openSavedFile) try {
+		return await electronBridge.openSavedFile(record.electronSavedId);
+	} catch {
+		return {
+			ok: false,
+			reason: "Could not open file on desktop"
+		};
+	}
+	return {
+		ok: false,
+		reason: "Device viewer unavailable"
+	};
+}
+async function revealNativeSavedFile(record) {
+	const electronBridge = getElectronFileBridge();
+	if (record.electronSavedId && electronBridge?.revealSavedFile) try {
+		return await electronBridge.revealSavedFile(record.electronSavedId);
+	} catch {
+		return {
+			ok: false,
+			reason: "Could not open folder"
+		};
+	}
+	return {
+		ok: false,
+		reason: "Folder reveal unavailable"
+	};
+}
+function hasNativeFileOpenSupport(record) {
+	if (!record) return false;
+	if (record.androidUri && getAndroidFileBridge()?.openSavedFile) return true;
+	if (record.electronSavedId && getElectronFileBridge()?.openSavedFile) return true;
+	return false;
+}
+function hasNativeRevealSupport(record) {
+	if (!record) return false;
+	return Boolean(record.electronSavedId && getElectronFileBridge()?.revealSavedFile);
 }
 function bytesToBase64(bytes) {
 	const SLICE = 32768;
@@ -11895,24 +12123,40 @@ var P2pFileManager = class {
 	hasLocalFile(fileId) {
 		return this.localFiles.has(fileId);
 	}
-	async requestDownload(fileId, fileName, fileSize, senderDeviceId) {
+	async requestDownload(fileId, fileName, fileSize, senderDeviceId, fileMime = "application/octet-stream") {
 		if (!isWebRtcSupported()) {
 			this.callbacks.onNotify?.("Peer-to-peer transfers are unsupported in this browser", "info");
 			return null;
 		}
 		const safeName = sanitizeFilename(fileName);
+		const previewKind = inferPreviewKind(fileMime, safeName);
+		const safePreviewMime = getSafePreviewMime(fileMime, safeName);
+		const shouldKeepPreviewInRam = (previewKind === "image" || previewKind === "video" || previewKind === "audio" || previewKind === "text") && fileSize >= 0 && fileSize <= MAX_IN_APP_PREVIEW_BYTES;
 		const transferId = generateTransferId();
 		const androidBridge = getAndroidFileBridge();
+		const electronBridge = !androidBridge ? getElectronFileBridge() : null;
 		let androidSaveToken = void 0;
+		let electronSaveToken = void 0;
 		let writableStream = void 0;
+		let targetLocationLabel = "Downloads";
 		if (androidBridge) try {
-			const token = androidBridge.beginSave(safeName);
+			const token = typeof androidBridge.beginSaveWithMime === "function" ? androidBridge.beginSaveWithMime(safeName, safePreviewMime) : androidBridge.beginSave(safeName);
 			if (token) androidSaveToken = token;
 		} catch {
 			androidSaveToken = void 0;
 		}
+		else if (electronBridge?.beginFileSave) try {
+			const started = await electronBridge.beginFileSave(safeName);
+			if (started?.ok && started.token) {
+				electronSaveToken = started.token;
+				if (started.folderLabel) targetLocationLabel = started.folderLabel;
+			}
+		} catch {
+			electronSaveToken = void 0;
+		}
 		else if (fileSize >= DISK_STREAM_THRESHOLD && typeof window.showSaveFilePicker === "function") try {
 			writableStream = await (await window.showSaveFilePicker({ suggestedName: safeName })).createWritable();
+			targetLocationLabel = "Chosen folder";
 		} catch (err) {
 			if (err?.name === "AbortError") return null;
 			writableStream = void 0;
@@ -11931,7 +12175,8 @@ var P2pFileManager = class {
 			finished: false,
 			timeoutId: null,
 			writableStream,
-			androidSaveToken
+			androidSaveToken,
+			electronSaveToken
 		};
 		this.sessions.set(transferId, session);
 		const emit = (patch) => {
@@ -11975,6 +12220,8 @@ var P2pFileManager = class {
 			let startTime = Date.now();
 			let lastEmit = 0;
 			const memoryChunks = [];
+			const previewChunks = [];
+			let previewBytes = 0;
 			let chain = Promise.resolve();
 			dc.onopen = () => {
 				if (session.timeoutId) {
@@ -12011,23 +12258,77 @@ var P2pFileManager = class {
 									return;
 								}
 								session.finished = true;
-								let savedToAndroidDownloads = false;
+								let finalLocationLabel = targetLocationLabel;
+								let finalFileName = safeName;
+								let androidUri;
+								let electronSavedId;
+								let previewObjectUrl;
 								if (session.androidSaveToken && androidBridge) {
-									const ok = androidBridge.finishSave(session.androidSaveToken);
+									const tok = session.androidSaveToken;
 									session.androidSaveToken = void 0;
-									if (!ok) {
+									if (typeof androidBridge.finishSaveDetailed === "function") {
+										let parsed = null;
+										try {
+											parsed = JSON.parse(androidBridge.finishSaveDetailed(tok));
+										} catch {
+											parsed = null;
+										}
+										if (!parsed || !parsed.ok) {
+											session.finished = false;
+											this.failSession(session, "Could not finish saving file on device");
+											return;
+										}
+										if (typeof parsed.uri === "string" && parsed.uri) androidUri = parsed.uri;
+										if (typeof parsed.label === "string" && parsed.label) finalLocationLabel = parsed.label;
+										if (typeof parsed.fileName === "string" && parsed.fileName) finalFileName = parsed.fileName;
+									} else {
+										if (!androidBridge.finishSave(tok)) {
+											session.finished = false;
+											this.failSession(session, "Could not finish saving file on device");
+											return;
+										}
+										finalLocationLabel = "Downloads";
+									}
+								} else if (session.electronSaveToken && electronBridge?.finishFileSave) {
+									const tok = session.electronSaveToken;
+									session.electronSaveToken = void 0;
+									const res = await electronBridge.finishFileSave(tok);
+									if (!res || !res.ok) {
 										session.finished = false;
-										this.failSession(session, "Could not finish saving file on device");
+										this.failSession(session, "Could not finish saving file on desktop");
 										return;
 									}
-									savedToAndroidDownloads = true;
+									if (res.savedId) electronSavedId = res.savedId;
+									if (res.folderLabel) finalLocationLabel = res.folderLabel;
+									if (res.fileName) finalFileName = res.fileName;
 								} else if (session.writableStream) {
 									await session.writableStream.close();
 									session.writableStream = void 0;
 								} else {
 									triggerSafeBlobDownload(memoryChunks, safeName);
+									if (shouldKeepPreviewInRam && memoryChunks.length > 0) {
+										const previewBlob = new Blob(memoryChunks, { type: safePreviewMime });
+										previewObjectUrl = URL.createObjectURL(previewBlob);
+									}
 									memoryChunks.length = 0;
 								}
+								if (!previewObjectUrl && shouldKeepPreviewInRam && previewChunks.length > 0) try {
+									const previewBlob = new Blob(previewChunks, { type: safePreviewMime });
+									previewObjectUrl = URL.createObjectURL(previewBlob);
+								} catch {}
+								previewChunks.length = 0;
+								const savedRecord = {
+									fileId,
+									name: finalFileName,
+									mime: safePreviewMime,
+									size: expectedBytes,
+									savedAt: Date.now(),
+									locationLabel: finalLocationLabel,
+									androidUri,
+									electronSavedId,
+									objectUrl: previewObjectUrl
+								};
+								this.callbacks.onFileSaved?.(savedRecord);
 								const elapsedSec = Math.max((Date.now() - startTime) / 1e3, .05);
 								emit({
 									status: "done",
@@ -12036,7 +12337,7 @@ var P2pFileManager = class {
 									percent: 100,
 									speedBps: Math.round(expectedBytes / elapsedSec)
 								});
-								this.callbacks.onNotify?.(savedToAndroidDownloads ? `Saved ${safeName} to Downloads/NoteJotter` : `Saved ${safeName}`, "success");
+								this.callbacks.onNotify?.(`Saved ${finalFileName} to ${finalLocationLabel}`, "success");
 								this.cleanupSession(transferId);
 							}
 						} catch {
@@ -12071,6 +12372,20 @@ var P2pFileManager = class {
 							session.androidSaveToken = void 0;
 							this.failSession(session, "Could not write file to device storage");
 							return;
+						}
+						if (shouldKeepPreviewInRam && previewBytes + plainBytes.byteLength <= MAX_IN_APP_PREVIEW_BYTES) {
+							previewChunks.push(plainBytes);
+							previewBytes += plainBytes.byteLength;
+						}
+					} else if (session.electronSaveToken && electronBridge?.writeFileChunk) {
+						if (!await electronBridge.writeFileChunk(session.electronSaveToken, bytesToBase64(plainBytes))) {
+							session.electronSaveToken = void 0;
+							this.failSession(session, "Could not write file to download folder");
+							return;
+						}
+						if (shouldKeepPreviewInRam && previewBytes + plainBytes.byteLength <= MAX_IN_APP_PREVIEW_BYTES) {
+							previewChunks.push(plainBytes);
+							previewBytes += plainBytes.byteLength;
 						}
 					} else if (session.writableStream) await session.writableStream.write(plainBytes);
 					else memoryChunks.push(plainBytes);
@@ -12358,6 +12673,13 @@ var P2pFileManager = class {
 			} catch {}
 			session.androidSaveToken = void 0;
 		}
+		if (session.electronSaveToken) {
+			const eBridge = getElectronFileBridge();
+			try {
+				eBridge?.abortFileSave?.(session.electronSaveToken);
+			} catch {}
+			session.electronSaveToken = void 0;
+		}
 		if (session.writableStream) {
 			try {
 				session.writableStream.abort();
@@ -12563,28 +12885,6 @@ var CircleCheck = createLucideIcon("circle-check", [["circle", {
 	d: "m9 12 2 2 4-4",
 	key: "dzmm74"
 }]]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var CircleQuestionMark = createLucideIcon("circle-question-mark", [
-	["circle", {
-		cx: "12",
-		cy: "12",
-		r: "10",
-		key: "1mglay"
-	}],
-	["path", {
-		d: "M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3",
-		key: "1u773s"
-	}],
-	["path", {
-		d: "M12 17h.01",
-		key: "p32p05"
-	}]
-]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -12825,6 +13125,64 @@ var File$1 = createLucideIcon("file", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Flashlight = createLucideIcon("flashlight", [
+	["path", {
+		d: "M18 6c0 2-2 2-2 4v10a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2V10c0-2-2-2-2-4V2h12z",
+		key: "1orkel"
+	}],
+	["line", {
+		x1: "6",
+		x2: "18",
+		y1: "6",
+		y2: "6",
+		key: "1z11jq"
+	}],
+	["line", {
+		x1: "12",
+		x2: "12",
+		y1: "12",
+		y2: "12",
+		key: "1f4yc1"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var FolderOpen = createLucideIcon("folder-open", [["path", {
+	d: "m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2",
+	key: "usdka0"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Globe = createLucideIcon("globe", [
+	["circle", {
+		cx: "12",
+		cy: "12",
+		r: "10",
+		key: "1mglay"
+	}],
+	["path", {
+		d: "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20",
+		key: "13o1zl"
+	}],
+	["path", {
+		d: "M2 12h20",
+		key: "9i4pu4"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Image$1 = createLucideIcon("image", [
 	["rect", {
 		width: "18",
@@ -13057,6 +13415,16 @@ var Pin = createLucideIcon("pin", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Play = createLucideIcon("play", [["path", {
+	d: "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z",
+	key: "10ikf1"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Plus = createLucideIcon("plus", [["path", {
 	d: "M5 12h14",
 	key: "1ays0h"
@@ -13183,6 +13551,21 @@ var Search = createLucideIcon("search", [["path", {
 	cy: "11",
 	r: "8",
 	key: "4ej97u"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Settings = createLucideIcon("settings", [["path", {
+	d: "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915",
+	key: "1i5ecw"
+}], ["circle", {
+	cx: "12",
+	cy: "12",
+	r: "3",
+	key: "1v7zrd"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -13380,6 +13763,69 @@ var X = createLucideIcon("x", [["path", {
 	d: "m6 6 12 12",
 	key: "d8bk6v"
 }]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var ZoomIn = createLucideIcon("zoom-in", [
+	["circle", {
+		cx: "11",
+		cy: "11",
+		r: "8",
+		key: "4ej97u"
+	}],
+	["line", {
+		x1: "21",
+		x2: "16.65",
+		y1: "21",
+		y2: "16.65",
+		key: "13gj7c"
+	}],
+	["line", {
+		x1: "11",
+		x2: "11",
+		y1: "8",
+		y2: "14",
+		key: "1vmskp"
+	}],
+	["line", {
+		x1: "8",
+		x2: "14",
+		y1: "11",
+		y2: "11",
+		key: "durymu"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var ZoomOut = createLucideIcon("zoom-out", [
+	["circle", {
+		cx: "11",
+		cy: "11",
+		r: "8",
+		key: "4ej97u"
+	}],
+	["line", {
+		x1: "21",
+		x2: "16.65",
+		y1: "21",
+		y2: "16.65",
+		key: "13gj7c"
+	}],
+	["line", {
+		x1: "8",
+		x2: "14",
+		y1: "11",
+		y2: "11",
+		key: "durymu"
+	}]
+]);
 // node_modules/react/cjs/react-jsx-runtime.production.js
 /**
 * @license React
@@ -13489,7 +13935,7 @@ function getFileIcon(mime, name) {
 	if (lowerMime.startsWith("text/") || lowerMime.includes("pdf") || lowerMime.includes("document") || /\.(pdf|txt|md|docx?|xlsx?|csv|json|pptx?)$/.test(lowerName)) return FileText;
 	return File$1;
 }
-var FileAttachmentStrip = ({ files, transfers, onDownload, onRemove, onCancelTransfer }) => {
+var FileAttachmentStrip = ({ files, transfers, savedFiles = {}, onDownload, onOpenFile, onRemove, onCancelTransfer }) => {
 	if (!files || files.length === 0) return null;
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 		className: "max-h-32 overflow-y-auto px-3.5 py-1.5 bg-[#f5ecc0]/90 border-t border-[#e2d69b]/80 space-y-1 z-10 select-none",
@@ -13498,27 +13944,43 @@ var FileAttachmentStrip = ({ files, transfers, onDownload, onRemove, onCancelTra
 			const safeName = sanitizeFilename(file.name);
 			const Icon = getFileIcon(file.mime, safeName);
 			const tx = transfers[file.id];
+			const saved = savedFiles[file.id];
 			const isActive = tx && (tx.status === "connecting" || tx.status === "transferring");
-			const isDone = tx?.status === "done";
-			const isError = tx?.status === "error";
+			const isSentDone = Boolean(file.isLocal && tx?.status === "done");
+			const isSaved = Boolean(!file.isLocal && (saved || tx?.status === "done"));
+			const isError = Boolean(!isSaved && tx?.status === "error");
 			const speedLabel = tx?.speedBps ? formatSpeed(tx.speedBps) : "";
+			const previewKind = inferPreviewKind(file.mime, safeName);
+			const canTapRowToOpen = Boolean(onOpenFile && !isActive && (file.isLocal || isSaved));
+			const handleOpen = () => {
+				if (onOpenFile) onOpenFile(file);
+			};
 			return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "rounded-lg bg-[#fbf5cd]/90 border border-[#e2d69b] px-2.5 py-1.5 shadow-[0_1px_0_rgba(69,35,21,0.04)]",
 				children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center gap-2 min-w-0",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							role: canTapRowToOpen ? "button" : void 0,
+							tabIndex: canTapRowToOpen ? 0 : void 0,
+							onClick: canTapRowToOpen ? handleOpen : void 0,
+							onKeyDown: canTapRowToOpen ? (e) => {
+								if (e.key === "Enter" || e.key === " ") {
+									e.preventDefault();
+									handleOpen();
+								}
+							} : void 0,
+							title: canTapRowToOpen ? `Open ${safeName}` : safeName,
+							className: `flex items-center gap-2 flex-1 min-w-0 rounded-md transition-opacity ${canTapRowToOpen ? "cursor-pointer hover:opacity-80 active:opacity-70" : ""}`,
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "w-6 h-6 rounded-md bg-[#452315]/[0.08] flex items-center justify-center shrink-0 text-[#6e3b26]",
 								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "w-3.5 h-3.5 stroke-[1.8]" })
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "flex-1 min-w-0",
 								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 									className: "flex items-center gap-1 min-w-0",
 									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 										className: "text-[11px] font-medium text-[#2b170e] truncate leading-tight",
-										title: safeName,
 										children: safeName
 									}), file.encrypted && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, {
 										className: "w-2.5 h-2.5 text-emerald-700 shrink-0 stroke-[2.2]",
@@ -13537,38 +13999,43 @@ var FileAttachmentStrip = ({ files, transfers, onDownload, onRemove, onCancelTra
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 											className: "truncate",
-											children: isActive ? tx.status === "connecting" ? "Connecting directly..." : `${tx.direction === "send" ? "Sending" : "Receiving"} ${tx.percent}%${speedLabel ? ` · ${speedLabel}` : ""}` : file.isLocal ? "Sharing" : file.senderDeviceName || "Paired device"
+											children: isActive ? tx.status === "connecting" ? "Connecting directly..." : `${tx.direction === "send" ? "Sending" : "Receiving"} ${tx.percent}%${speedLabel ? ` · ${speedLabel}` : ""}` : file.isLocal ? "Sharing · tap to view" : isSaved ? `Saved · ${saved?.locationLabel || "Downloads"}` : file.senderDeviceName || "Paired device"
 										})
 									]
 								})]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-								className: "flex items-center gap-1 shrink-0",
-								children: isActive && tx ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onCancelTransfer(tx.transferId),
-									title: "Cancel transfer",
-									className: "inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/[0.07] hover:bg-black/[0.13] active:scale-95 text-[10px] font-medium text-[#452315] transition-all cursor-pointer",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-2.5 h-2.5 animate-spin text-emerald-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Cancel" })]
-								}) : file.isLocal ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [isDone && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-									className: "inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-800 px-1.5 py-0.5",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3 h-3 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sent" })]
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-									type: "button",
-									onClick: () => onRemove(file.id),
-									title: "Stop sharing file",
-									"aria-label": `Remove ${safeName}`,
-									className: "w-6 h-6 flex items-center justify-center rounded-md text-[#6e3b26]/75 hover:text-[#991b1b] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "w-3.5 h-3.5 stroke-[2]" })
-								})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-									type: "button",
-									onClick: () => onDownload(file),
-									title: isError ? "Retry download" : isDone ? "Download again" : "Download directly",
-									className: `inline-flex items-center gap-1 px-2 py-1 rounded-md active:scale-95 text-[10px] font-medium transition-all cursor-pointer ${isDone ? "bg-emerald-800/12 hover:bg-emerald-800/20 text-emerald-900" : isError ? "bg-[#991b1b]/15 hover:bg-[#991b1b]/25 text-[#7f1d1d]" : "bg-[#452315] hover:bg-[#5c301e] text-[#faf3e0]"}`,
-									children: isDone ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 stroke-[2.4]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saved" })] }) : isError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-2.5 h-2.5 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Retry" })] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-2.5 h-2.5 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Download" })] })
-								})
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "flex items-center gap-1 shrink-0",
+							children: isActive && tx ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => onCancelTransfer(tx.transferId),
+								title: "Cancel transfer",
+								className: "inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/[0.07] hover:bg-black/[0.13] active:scale-95 text-[10px] font-medium text-[#452315] transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-2.5 h-2.5 animate-spin text-emerald-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Cancel" })]
+							}) : file.isLocal ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [isSentDone && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-800 px-1 py-0.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3 h-3 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sent" })]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => onRemove(file.id),
+								title: "Stop sharing file",
+								"aria-label": `Remove ${safeName}`,
+								className: "w-6 h-6 flex items-center justify-center rounded-md text-[#6e3b26]/75 hover:text-[#991b1b] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "w-3.5 h-3.5 stroke-[2]" })
+							})] }) : isSaved ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: handleOpen,
+								title: `Open ${safeName}`,
+								className: "inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-800/15 hover:bg-emerald-800/25 active:scale-95 text-[10px] font-semibold text-emerald-900 transition-all cursor-pointer",
+								children: [previewKind === "video" || previewKind === "audio" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Play, { className: "w-2.5 h-2.5 stroke-[2.4] fill-current" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Eye, { className: "w-2.5 h-2.5 stroke-[2.3]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open" })]
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => onDownload(file),
+								title: isError ? "Retry download" : "Download directly",
+								className: `inline-flex items-center gap-1 px-2 py-1 rounded-md active:scale-95 text-[10px] font-medium transition-all cursor-pointer ${isError ? "bg-[#991b1b]/15 hover:bg-[#991b1b]/25 text-[#7f1d1d]" : "bg-[#452315] hover:bg-[#5c301e] text-[#faf3e0]"}`,
+								children: isError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-2.5 h-2.5 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Retry" })] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-2.5 h-2.5 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Download" })] })
 							})
-						]
+						})]
 					}),
 					isActive && tx && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "mt-1.5 h-1 w-full bg-black/10 rounded-full overflow-hidden",
@@ -13588,7 +14055,7 @@ var FileAttachmentStrip = ({ files, transfers, onDownload, onRemove, onCancelTra
 	});
 };
 // src/platforms/AndroidApp.tsx
-var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onOpenScanner, onOpenPinModal, onOpenTroubleshoot, onNewNote, onOpenPermissions, remoteTypingDevice, sharedFiles = [], fileTransfers = {}, onAttachFiles, onDownloadFile, onRemoveFile, onCancelTransfer }) => {
+var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onOpenScanner, onOpenPinModal, onOpenTroubleshoot, onNewNote, onOpenPermissions, remoteTypingDevice, sharedFiles = [], fileTransfers = {}, savedFiles = {}, onAttachFiles, onDownloadFile, onOpenFile, onRemoveFile, onCancelTransfer }) => {
 	const textareaRef = (0, import_react.useRef)(null);
 	const fileInputRef = (0, import_react.useRef)(null);
 	const [copied, setCopied] = (0, import_react.useState)(false);
@@ -13695,9 +14162,9 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 									triggerHaptic();
 									onOpenTroubleshoot();
 								},
-								title: "Connection",
+								title: "Settings",
 								className: "w-6 h-6 flex items-center justify-center hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/75 hover:text-white transition-all shrink-0 cursor-pointer",
-								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleQuestionMark, { className: "w-3 h-3 stroke-[1.8] shrink-0" })
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Settings, { className: "w-3 h-3 stroke-[1.8] shrink-0" })
 							}),
 							onOpenPermissions && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								onClick: () => {
@@ -13790,7 +14257,9 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 					onDownloadFile && onRemoveFile && onCancelTransfer && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileAttachmentStrip, {
 						files: sharedFiles,
 						transfers: fileTransfers,
+						savedFiles,
 						onDownload: onDownloadFile,
+						onOpenFile,
 						onRemove: onRemoveFile,
 						onCancelTransfer
 					}),
@@ -13976,7 +14445,7 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 	});
 };
 // src/platforms/WindowsApp.tsx
-var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remoteTypingDevice, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onNewNote, onOpenLanModal, sharedFiles = [], fileTransfers = {}, onAttachFiles, onDownloadFile, onRemoveFile, onCancelTransfer }) => {
+var WindowsApp = ({ note, history, connectedDevices, sessionId, pin, lanIp, lanPort, remoteTypingDevice, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onNewNote, onOpenLanModal, onOpenTroubleshoot, sharedFiles = [], fileTransfers = {}, savedFiles = {}, onAttachFiles, onDownloadFile, onOpenFile, onRemoveFile, onCancelTransfer, isInternetRoom = false }) => {
 	const [copied, setCopied] = (0, import_react.useState)(false);
 	const [pasted, setPasted] = (0, import_react.useState)(false);
 	const [isHistoryOpen, setIsHistoryOpen] = (0, import_react.useState)(false);
@@ -14115,7 +14584,7 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 		hour: "numeric",
 		minute: "2-digit"
 	})}`;
-	const displayLanLabel = lanIp && lanIp !== "127.0.0.1" && lanIp !== "localhost" ? lanIp : "LAN Sync";
+	const displayLanLabel = isInternetRoom ? sessionId && sessionId !== "DEFAULT" ? sessionId : "Internet" : lanIp && lanIp !== "127.0.0.1" && lanIp !== "localhost" ? lanIp : "LAN Sync";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: `h-screen w-screen overflow-hidden flex flex-col bg-[#2b170e] select-none font-sans shadow-2xl transition-all duration-200 ${isPinned ? "border border-white/20" : "border border-[#3e2215]"}`,
 		children: [
@@ -14129,10 +14598,10 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 						style: { WebkitAppRegion: "no-drag" },
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 							onClick: onOpenLanModal,
-							title: `LAN: ${lanIp}:${lanPort} | PIN: ${pin}`,
-							className: `flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/95 text-[11px] font-medium tracking-tight transition-all cursor-pointer ${isWidgetMode ? "w-6 h-6 p-0" : "px-2.5 py-0.5 max-w-[130px]"}`,
+							title: isInternetRoom ? `Internet Room: ${sessionId} | PIN: ${pin}` : `LAN: ${lanIp}:${lanPort} | PIN: ${pin}`,
+							className: `flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/95 text-[11px] font-medium tracking-tight transition-all cursor-pointer ${isWidgetMode ? "w-6 h-6 p-0" : "px-2.5 py-0.5 max-w-[135px]"}`,
 							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(QrCode, { className: "w-3 h-3 text-[#faf3e0]/80 stroke-[1.8] shrink-0" }),
+								isInternetRoom ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-3 h-3 text-sky-300 stroke-[1.9] shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(QrCode, { className: "w-3 h-3 text-[#faf3e0]/80 stroke-[1.8] shrink-0" }),
 								!isWidgetMode && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 									className: "font-mono text-[11px] truncate",
 									children: displayLanLabel
@@ -14186,6 +14655,12 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 									title: isWidgetMode ? "Standard Size" : "Mini Widget",
 									className: `w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 ${isWidgetMode ? "bg-white/20 text-white" : "text-[#faf3e0]/75 hover:text-white hover:bg-white/10"}`,
 									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LayoutTemplate, { className: "w-3 h-3 stroke-[1.8]" })
+								}),
+								onOpenTroubleshoot && !isWidgetMode && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									onClick: onOpenTroubleshoot,
+									title: "Settings & Downloads",
+									className: "w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 text-[#faf3e0]/75 hover:text-white hover:bg-white/10",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Settings, { className: "w-3 h-3 stroke-[1.8]" })
 								})
 							]
 						}), !isElectron && !isWidgetMode && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -14323,7 +14798,9 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 					onDownloadFile && onRemoveFile && onCancelTransfer && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileAttachmentStrip, {
 						files: sharedFiles,
 						transfers: fileTransfers,
+						savedFiles,
 						onDownload: onDownloadFile,
+						onOpenFile,
 						onRemove: onRemoveFile,
 						onCancelTransfer
 					}),
@@ -16879,11 +17356,14 @@ var import_browser = /* @__PURE__ */ __toESM((/* @__PURE__ */ __commonJSMin(((ex
 		return SvgRenderer.render(data, opts);
 	});
 })))(), 1);
-var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId = "DEFAULT", allIps, onSelectIp, onUpdateLanTarget, onRegeneratePin, onRegenerateRoom, isHostedWeb = false, onOpenTroubleshoot, isElectron, connectedClients, connectedDeviceList = [], onKickDevice, e2eeEnabled = false, e2eeKey = "", onToggleE2ee, onRegenerateE2eeKey, remotePcTarget = null, onJoinRemotePc, onReturnToLocalHost }) => {
-	const [activeTab, setActiveTab] = (0, import_react.useState)(remotePcTarget ? "join" : "host");
+var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId = "DEFAULT", allIps, onSelectIp, onUpdateLanTarget, onRegeneratePin, onRegenerateRoom, isHostedWeb = false, onOpenTroubleshoot, isElectron, connectedClients, connectedDeviceList = [], onKickDevice, e2eeEnabled = false, e2eeKey = "", onToggleE2ee, onRegenerateE2eeKey, remotePcTarget = null, onJoinRemotePc, onReturnToLocalHost, cloudRelayUrl = "", onStartInternetHost, isConnected = false }) => {
+	const remoteIsHttps = Boolean(remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host));
+	const [activeTab, setActiveTab] = (0, import_react.useState)(isElectron ? remoteIsHttps ? "internet" : remotePcTarget ? "join" : "host" : remotePcTarget && !remoteIsHttps ? "join" : "host");
 	const [qrDataUrl, setQrDataUrl] = (0, import_react.useState)("");
 	const [copiedField, setCopiedField] = (0, import_react.useState)(null);
 	const [targetInput, setTargetInput] = (0, import_react.useState)("");
+	const [relayInput, setRelayInput] = (0, import_react.useState)(cloudRelayUrl);
+	const [editingRelay, setEditingRelay] = (0, import_react.useState)(false);
 	const [joinAddress, setJoinAddress] = (0, import_react.useState)("");
 	const [joinRoom, setJoinRoom] = (0, import_react.useState)("");
 	const [joinPin, setJoinPin] = (0, import_react.useState)("");
@@ -16891,27 +17371,47 @@ var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId
 	const [showJoinKey, setShowJoinKey] = (0, import_react.useState)(false);
 	(0, import_react.useEffect)(() => {
 		if (isOpen) {
-			setActiveTab(remotePcTarget ? "join" : "host");
+			const nextIsHttps = Boolean(remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host));
+			setActiveTab(isElectron ? nextIsHttps ? "internet" : remotePcTarget ? "join" : "host" : remotePcTarget && !nextIsHttps ? "join" : "host");
 			if (remotePcTarget) {
 				const hasScheme = /^(https?|wss?):\/\//i.test(remotePcTarget.host);
 				setJoinAddress(hasScheme ? remotePcTarget.host : `${remotePcTarget.host}:${remotePcTarget.port}`);
 			} else setJoinAddress("");
+			setRelayInput(cloudRelayUrl);
+			setEditingRelay(false);
 			setJoinRoom("");
 			setJoinPin("");
 			setJoinKey("");
 			setShowJoinKey(false);
 		}
-	}, [isOpen, remotePcTarget]);
-	const useHttps = !isElectron && typeof window !== "undefined" && window.location.protocol === "https:";
+	}, [
+		isOpen,
+		remotePcTarget,
+		isElectron,
+		cloudRelayUrl
+	]);
+	let remoteHttpsOrigin = "";
+	let remoteHttpsHost = "";
+	if (remoteIsHttps && remotePcTarget) try {
+		const parsed = new URL(remotePcTarget.host.replace(/^wss:\/\//i, "https://"));
+		remoteHttpsOrigin = parsed.origin;
+		remoteHttpsHost = parsed.host;
+	} catch {
+		remoteHttpsOrigin = remotePcTarget.host.replace(/^wss:\/\//i, "https://").replace(/\/+$/, "");
+		remoteHttpsHost = remoteHttpsOrigin.replace(/^https?:\/\//i, "");
+	}
+	const browserIsHttps = !isElectron && typeof window !== "undefined" && window.location.protocol === "https:";
+	const useHttps = activeTab === "internet" ? Boolean(remoteHttpsOrigin) : remoteIsHttps ? !isElectron : browserIsHttps;
 	const hostToUse = lanIp && lanIp !== "127.0.0.1" && lanIp !== "localhost" ? lanIp.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : typeof window !== "undefined" && window.location.hostname !== "localhost" ? window.location.hostname : "127.0.0.1";
-	const portToUse = useHttps ? typeof window !== "undefined" && window.location.port ? parseInt(window.location.port, 10) : 443 : lanPort || 8432;
-	const displayAddress = useHttps && typeof window !== "undefined" ? window.location.host : `${hostToUse}:${portToUse}`;
-	const qrOrigin = useHttps && typeof window !== "undefined" ? window.location.origin : `http://${hostToUse}:${portToUse}`;
+	const portToUse = useHttps ? typeof window !== "undefined" && browserIsHttps && window.location.port ? parseInt(window.location.port, 10) : 443 : lanPort || 8432;
+	const displayAddress = useHttps ? remoteHttpsHost || (typeof window !== "undefined" ? window.location.host : hostToUse) : `${hostToUse}:${portToUse}`;
+	const qrOrigin = useHttps ? remoteHttpsOrigin || (typeof window !== "undefined" ? window.location.origin : `https://${hostToUse}`) : `http://${hostToUse}:${portToUse}`;
 	const keyFragment = e2eeEnabled && e2eeKey.trim() ? `#k=${encodeURIComponent(e2eeKey.trim())}` : "";
 	const qrAddress = useHttps ? `${qrOrigin}/?room=${encodeURIComponent(sessionId)}&pin=${encodeURIComponent(pin)}${keyFragment}` : `${qrOrigin}/?room=${encodeURIComponent(sessionId)}&host=${encodeURIComponent(hostToUse)}&port=${portToUse}&pin=${encodeURIComponent(pin)}${keyFragment}`;
+	const showingActiveQr = activeTab === "host" && (!isElectron || !remotePcTarget) || activeTab === "internet" && remoteIsHttps;
 	(0, import_react.useEffect)(() => {
-		if (isOpen && activeTab === "host" && qrAddress) import_browser.toDataURL(qrAddress, {
-			width: 192,
+		if (isOpen && showingActiveQr && qrAddress) import_browser.toDataURL(qrAddress, {
+			width: 240,
 			margin: 1,
 			errorCorrectionLevel: "M",
 			color: {
@@ -16921,7 +17421,7 @@ var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId
 		}).then((url) => setQrDataUrl(url)).catch(() => setQrDataUrl(""));
 	}, [
 		isOpen,
-		activeTab,
+		showingActiveQr,
 		qrAddress
 	]);
 	if (!isOpen) return null;
@@ -16960,7 +17460,37 @@ var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId
 			className: "w-full max-w-[260px] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
 			onClick: (e) => e.stopPropagation(),
 			children: [
-				onJoinRemotePc && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				isElectron && onStartInternetHost && onJoinRemotePc ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid grid-cols-3 p-0.5 bg-white/[0.07] rounded-xl gap-0.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => setActiveTab("host"),
+							className: `py-1 rounded-[10px] text-[10px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${activeTab === "host" ? "bg-white/15 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wifi, { className: "w-2.5 h-2.5" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Wi-Fi" }),
+								!remotePcTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1 h-1 rounded-full bg-emerald-400" })
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => setActiveTab("internet"),
+							className: `py-1 rounded-[10px] text-[10px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${activeTab === "internet" ? "bg-white/15 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-2.5 h-2.5" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Internet" }),
+								remoteIsHttps && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1 h-1 rounded-full bg-sky-400" })
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => setActiveTab("join"),
+							className: `py-1 rounded-[10px] text-[10px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${activeTab === "join" ? "bg-white/15 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Join" }), remotePcTarget && !remoteIsHttps && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1 h-1 rounded-full bg-emerald-400" })]
+						})
+					]
+				}) : onJoinRemotePc ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "grid grid-cols-2 p-0.5 bg-white/[0.07] rounded-xl",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
@@ -16973,14 +17503,14 @@ var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId
 						className: `py-1 rounded-[10px] text-[11px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${activeTab === "join" ? "bg-white/15 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Join PC" }), remotePcTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1.5 h-1.5 rounded-full bg-emerald-400" })]
 					})]
-				}),
+				}) : null,
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-center gap-1.5",
 					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2 h-2 rounded-full ${connectedClients > 0 ? "bg-emerald-400 animate-pulse" : "bg-amber-400"}` }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2 h-2 rounded-full ${connectedClients > 0 ? "bg-emerald-400 animate-pulse" : useHttps && !isConnected ? "bg-red-400 animate-pulse" : "bg-amber-400"}` }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 							className: "text-xs font-semibold text-neutral-200 tracking-tight",
-							children: activeTab === "join" ? remotePcTarget ? "Joined Remote PC" : "Pair With PC" : connectedClients > 0 ? `${connectedClients} Synced` : "Wi-Fi Sync"
+							children: activeTab === "join" ? remotePcTarget ? "Joined Remote PC" : "Pair With PC" : activeTab === "internet" ? remoteIsHttps ? connectedClients > 0 ? `Internet · ${connectedClients} Synced` : isConnected ? "Internet Room Ready" : "Connecting Relay..." : "Internet Sync" : connectedClients > 0 ? `${connectedClients} Synced` : useHttps ? "Internet Sync" : "Local Wi-Fi Sync"
 						}),
 						e2eeEnabled && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 							title: "End-to-End Encrypted (AES-256-GCM)",
@@ -16989,19 +17519,108 @@ var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId
 						})
 					]
 				}),
-				activeTab === "host" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+				activeTab === "internet" && isElectron && !remoteIsHttps ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
+					onSubmit: (e) => {
+						e.preventDefault();
+						if (onStartInternetHost && relayInput.trim()) onStartInternetHost(relayInput.trim());
+					},
+					className: "space-y-2.5 pt-1",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "rounded-xl bg-white/[0.05] p-3 text-center space-y-1.5",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-6 h-6 text-sky-300 mx-auto" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[11px] font-medium text-neutral-100 leading-snug",
+									children: "Sync over any network"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[10px] text-neutral-400 leading-snug",
+									children: "Start a private, PIN-locked, end-to-end encrypted room so your phone can scan this QR over mobile data or another Wi-Fi."
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between px-0.5 text-[10px] text-neutral-400",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Relay server" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => setEditingRelay((v) => !v),
+									className: "hover:text-neutral-200 cursor-pointer",
+									children: editingRelay ? "Hide" : "Change"
+								})]
+							}), editingRelay ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+								type: "url",
+								value: relayInput,
+								onChange: (e) => setRelayInput(e.target.value),
+								placeholder: "https://your-notejotter-url",
+								required: true,
+								spellCheck: false,
+								className: "w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[10px] text-white outline-none placeholder:text-neutral-500"
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "px-2.5 py-1.5 bg-white/[0.05] rounded-xl font-mono text-[10px] text-neutral-300 truncate",
+								children: relayInput.replace(/^https?:\/\//i, "") || "Not set — click Change"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "submit",
+							disabled: !relayInput.trim(),
+							className: "w-full py-2 rounded-xl bg-emerald-600/85 hover:bg-emerald-600 disabled:opacity-40 active:scale-[0.98] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Start Internet Room" })]
+						})
+					]
+				}) : activeTab === "host" && isElectron && remotePcTarget ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-2.5 pt-1",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "rounded-xl bg-white/[0.05] p-3 text-center space-y-1.5",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wifi, { className: "w-6 h-6 text-amber-300 mx-auto" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "text-[11px] font-medium text-neutral-100",
+									children: [
+										"Currently in ",
+										remoteIsHttps ? "Internet" : "Remote",
+										" mode"
+									]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[10px] text-neutral-400 leading-snug",
+									children: remoteIsHttps ? "Use the Internet tab to scan the active QR code over mobile data, or switch back to offline local Wi-Fi hosting below." : "Switch back to host your own offline local Wi-Fi room."
+								})
+							]
+						}),
+						remoteIsHttps && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => setActiveTab("internet"),
+							className: "w-full py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-3.5 h-3.5 text-sky-300" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Show Active Internet QR" })]
+						}),
+						onReturnToLocalHost && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => {
+								onReturnToLocalHost();
+								setActiveTab("host");
+							},
+							className: "w-full py-1.5 rounded-xl bg-white/[0.08] hover:bg-white/15 text-[11px] font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Switch to Local Wi-Fi Host" })]
+						})
+					]
+				}) : activeTab === "host" || activeTab === "internet" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "flex items-center justify-center p-2 bg-white rounded-xl mx-auto w-32 h-32",
+						className: "relative flex items-center justify-center p-2 bg-white rounded-xl mx-auto w-36 h-36",
 						children: qrDataUrl ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
 							src: qrDataUrl,
 							alt: "Pairing QR code",
 							className: "w-full h-full object-contain"
-						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "text-neutral-400 text-[10px]",
-							children: "..."
-						})
+						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-4 h-4 animate-spin text-neutral-400" })
 					}),
-					(isHostedWeb || sessionId !== "DEFAULT") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					useHttps && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-[10px] text-center text-sky-300/90 leading-tight",
+						children: "Works over mobile data & different Wi-Fi networks"
+					}),
+					(isHostedWeb || useHttps || sessionId !== "DEFAULT") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 							className: "text-[11px] text-neutral-400 font-medium",
@@ -45982,24 +46601,118 @@ function toHtml5QrcodeFullConfig(config, verbose) {
 	return Html5QrcodeScanner;
 })();
 // src/components/QrScannerModal.tsx
-var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
+function parseScannedTarget(rawText) {
+	const trimmed = (rawText || "").trim();
+	if (!trimmed || trimmed.length > 2048) return null;
+	if (/^(https?|wss?):\/\//i.test(trimmed)) try {
+		const httpLike = trimmed.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+		const u = new URL(httpLike);
+		if (!u.hostname) return null;
+		const isSecure = u.protocol === "https:";
+		const room = (u.searchParams.get("room") || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 24);
+		const hasPin = /^\d{4}$/.test((u.searchParams.get("pin") || "").trim());
+		const hasE2ee = Boolean(extractKeyFromUrl(trimmed));
+		const explicitHost = (u.searchParams.get("host") || "").trim();
+		const hostLabel = isSecure ? u.host : explicitHost ? `${explicitHost}:${u.searchParams.get("port") || u.port || "8432"}` : `${u.hostname}:${u.port || "8432"}`;
+		return {
+			raw: trimmed,
+			mode: isSecure ? "internet" : "lan",
+			hostLabel,
+			room: room && room !== "DEFAULT" ? room : void 0,
+			hasPin,
+			hasE2ee
+		};
+	} catch {
+		return null;
+	}
+	if (/^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(trimmed) && trimmed.includes(".")) return {
+		raw: trimmed,
+		mode: "lan",
+		hostLabel: trimmed.includes(":") ? trimmed : `${trimmed}:8432`,
+		hasPin: false,
+		hasE2ee: false
+	};
+	return null;
+}
+var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect, connectionFeedback, onOpenTroubleshoot, onRetryConnect, soundEnabled = true }) => {
+	const [cameraState, setCameraState] = (0, import_react.useState)("starting");
 	const [scannerError, setScannerError] = (0, import_react.useState)(null);
+	const [invalidQrNotice, setInvalidQrNotice] = (0, import_react.useState)(null);
 	const [manualInput, setManualInput] = (0, import_react.useState)("");
-	const [scannedResult, setScannedResult] = (0, import_react.useState)(null);
+	const [scanSummary, setScanSummary] = (0, import_react.useState)(null);
+	const [scanStartedAt, setScanStartedAt] = (0, import_react.useState)(0);
+	const [elapsedSec, setElapsedSec] = (0, import_react.useState)(0);
+	const [scanSessionKey, setScanSessionKey] = (0, import_react.useState)(0);
+	const [torchSupported, setTorchSupported] = (0, import_react.useState)(false);
+	const [torchOn, setTorchOn] = (0, import_react.useState)(false);
 	const scannerRef = (0, import_react.useRef)(null);
 	const onScanSuccessRef = (0, import_react.useRef)(onScanSuccess);
 	const onCloseRef = (0, import_react.useRef)(onClose);
+	const soundEnabledRef = (0, import_react.useRef)(soundEnabled);
+	const invalidTimerRef = (0, import_react.useRef)(null);
+	const autoCloseTimerRef = (0, import_react.useRef)(null);
 	const containerId = "qr-camera-reader";
 	(0, import_react.useEffect)(() => {
 		onScanSuccessRef.current = onScanSuccess;
 		onCloseRef.current = onClose;
-	}, [onScanSuccess, onClose]);
+		soundEnabledRef.current = soundEnabled;
+	}, [
+		onScanSuccess,
+		onClose,
+		soundEnabled
+	]);
 	(0, import_react.useEffect)(() => {
-		if (!isOpen) return;
+		if (isOpen) {
+			setScanSummary(null);
+			setScanStartedAt(0);
+			setElapsedSec(0);
+			setInvalidQrNotice(null);
+			setManualInput("");
+			setTorchOn(false);
+			setTorchSupported(false);
+		} else {
+			if (invalidTimerRef.current) clearTimeout(invalidTimerRef.current);
+			if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
+		}
+	}, [isOpen]);
+	(0, import_react.useEffect)(() => {
+		if (!isOpen || !scanSummary) return;
+		const interval = setInterval(() => {
+			setElapsedSec(Math.max(0, Math.floor((Date.now() - scanStartedAt) / 1e3)));
+		}, 500);
+		return () => clearInterval(interval);
+	}, [
+		isOpen,
+		scanSummary,
+		scanStartedAt
+	]);
+	(0, import_react.useEffect)(() => {
+		if (!isOpen || !scanSummary || !connectionFeedback) return;
+		if (connectionFeedback.updatedAt < scanStartedAt) return;
+		if (connectionFeedback.phase === "connected") {
+			playSyncChime(soundEnabledRef.current);
+			triggerHaptic();
+			autoCloseTimerRef.current = setTimeout(() => {
+				onCloseRef.current();
+			}, 900);
+			return () => {
+				if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
+			};
+		}
+	}, [
+		isOpen,
+		scanSummary,
+		scanStartedAt,
+		connectionFeedback
+	]);
+	(0, import_react.useEffect)(() => {
+		if (!isOpen || scanSummary) return;
 		let isMounted = true;
 		let handledScan = false;
+		setCameraState("starting");
 		setScannerError(null);
-		setScannedResult(null);
+		setTorchSupported(false);
+		setTorchOn(false);
 		const timer = setTimeout(async () => {
 			if (!isMounted) return;
 			try {
@@ -46010,28 +46723,53 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 				scannerRef.current = scanner;
 				await scanner.start({ facingMode: "environment" }, {
 					fps: 15,
-					qrbox: {
-						width: 170,
-						height: 170
+					qrbox: (viewfinderWidth, viewfinderHeight) => {
+						const size = Math.max(150, Math.min(240, Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * .8)));
+						return {
+							width: size,
+							height: size
+						};
 					},
 					aspectRatio: 1
 				}, (decodedText) => {
 					if (!isMounted || handledScan) return;
+					const parsed = parseScannedTarget(decodedText);
+					if (!parsed) {
+						setInvalidQrNotice("Not a NoteJotter QR — keep aiming");
+						if (invalidTimerRef.current) clearTimeout(invalidTimerRef.current);
+						invalidTimerRef.current = setTimeout(() => {
+							setInvalidQrNotice(null);
+						}, 2200);
+						return;
+					}
 					handledScan = true;
 					triggerHaptic();
-					setScannedResult(decodedText);
+					playSyncChime(soundEnabledRef.current);
+					const now = Date.now();
+					setInvalidQrNotice(null);
+					setScanStartedAt(now);
+					setElapsedSec(0);
+					setScanSummary(parsed);
 					scanner.stop().catch(() => {}).finally(() => {
 						try {
 							scanner.clear();
 						} catch {}
 						if (scannerRef.current === scanner) scannerRef.current = null;
-						onScanSuccessRef.current(decodedText);
-						onCloseRef.current();
+						onScanSuccessRef.current(parsed.raw);
 					});
 				}, () => {});
-			} catch {
 				if (!isMounted) return;
-				setScannerError("Camera unavailable");
+				setCameraState("scanning");
+				try {
+					if ((scanner.getRunningTrackCameraCapabilities?.())?.torchFeature?.()?.isSupported?.()) setTorchSupported(true);
+				} catch {}
+			} catch (err) {
+				if (!isMounted) return;
+				const msg = String(err?.message || err || "").toLowerCase();
+				setCameraState("error");
+				if (msg.includes("permission") || msg.includes("notallowed") || msg.includes("denied")) setScannerError("Camera permission denied");
+				else if (msg.includes("notfound") || msg.includes("no camera")) setScannerError("No rear camera detected");
+				else setScannerError("Camera unavailable");
 			}
 		}, 150);
 		return () => {
@@ -46050,52 +46788,139 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 				} catch {}
 			}
 		};
-	}, [isOpen]);
+	}, [
+		isOpen,
+		scanSummary,
+		scanSessionKey
+	]);
 	if (!isOpen) return null;
+	const handleToggleTorch = async () => {
+		const scanner = scannerRef.current;
+		if (!scanner) return;
+		try {
+			const next = !torchOn;
+			const torch = scanner.getRunningTrackCameraCapabilities?.()?.torchFeature?.();
+			if (torch?.apply) {
+				await torch.apply(next);
+				setTorchOn(next);
+			}
+		} catch {}
+	};
 	const handleManualSubmit = (e) => {
 		e.preventDefault();
-		if (manualInput.trim()) {
-			onManualConnect(manualInput.trim());
-			onClose();
+		const trimmed = manualInput.trim();
+		if (!trimmed) return;
+		const parsed = parseScannedTarget(trimmed);
+		const now = Date.now();
+		triggerHaptic();
+		if (parsed) {
+			setScanStartedAt(now);
+			setElapsedSec(0);
+			setScanSummary(parsed);
+			onManualConnect(parsed.raw);
+		} else {
+			setInvalidQrNotice("Enter a valid https:// invite link or IP");
+			if (invalidTimerRef.current) clearTimeout(invalidTimerRef.current);
+			invalidTimerRef.current = setTimeout(() => setInvalidQrNotice(null), 2500);
 		}
 	};
+	const handleScanAgain = () => {
+		if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
+		setScanSummary(null);
+		setScanStartedAt(0);
+		setElapsedSec(0);
+		setInvalidQrNotice(null);
+		setScanSessionKey((k) => k + 1);
+	};
+	const freshFeedback = scanSummary && connectionFeedback && connectionFeedback.updatedAt >= scanStartedAt ? connectionFeedback : null;
+	const activePhase = freshFeedback?.phase || "connecting";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in",
+		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/70 backdrop-blur-sm animate-in fade-in",
 		onClick: onClose,
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "w-full max-w-[240px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
+			className: "w-full max-w-[270px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
 			onClick: (e) => e.stopPropagation(),
-			children: [
-				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "text-center",
-					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "text-xs font-semibold text-neutral-200 tracking-tight",
-						children: "Scan QR"
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex items-center justify-between px-0.5",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "w-6",
+						"aria-hidden": "true"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-xs font-semibold text-neutral-100 tracking-tight",
+						children: scanSummary ? "Connecting..." : "Scan Pairing QR"
+					}),
+					torchSupported && !scanSummary ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: handleToggleTorch,
+						title: torchOn ? "Turn off light" : "Turn on light",
+						className: `w-6 h-6 rounded-full flex items-center justify-center transition-colors cursor-pointer ${torchOn ? "bg-white/25 text-amber-200" : "bg-white/10 text-neutral-300 hover:bg-white/15"}`,
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Flashlight, { className: "w-3 h-3" })
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "w-6",
+						"aria-hidden": "true"
 					})
-				}),
-				!scannerError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				]
+			}), !scanSummary ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+				cameraState !== "error" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "relative w-full aspect-square bg-black rounded-xl overflow-hidden flex items-center justify-center",
 					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 							id: containerId,
 							className: "w-full h-full object-cover"
 						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						cameraState === "scanning" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 							className: "pointer-events-none absolute inset-0 flex items-center justify-center",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "w-36 h-36 border border-emerald-400/70 rounded-xl" })
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "relative w-44 h-44",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-emerald-400 rounded-tl-lg" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-emerald-400 rounded-tr-lg" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute bottom-0 left-0 w-5 h-5 border-b-2 border-l-2 border-emerald-400 rounded-bl-lg" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute bottom-0 right-0 w-5 h-5 border-b-2 border-r-2 border-emerald-400 rounded-br-lg" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "absolute inset-x-3 top-1/2 -translate-y-1/2 h-px bg-emerald-400/75 shadow-[0_0_8px_rgba(52,211,153,0.9)] animate-pulse" })
+								]
+							})
 						}),
-						scannedResult && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "absolute inset-0 bg-neutral-950/90 flex items-center justify-center text-emerald-400",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-7 h-7" })
+						cameraState === "starting" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "absolute inset-0 bg-neutral-950/85 flex flex-col items-center justify-center gap-2 text-neutral-300",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-5 h-5 animate-spin text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-[11px] font-medium",
+								children: "Starting camera..."
+							})]
+						}),
+						cameraState === "scanning" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "pointer-events-none absolute bottom-2 inset-x-2 flex justify-center",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: `px-2.5 py-0.5 rounded-full text-[10px] font-medium backdrop-blur-md ${invalidQrNotice ? "bg-amber-950/90 text-amber-200 border border-amber-400/30" : "bg-black/65 text-neutral-100"}`,
+								children: invalidQrNotice || "Aim at PC QR code"
+							})
 						})
 					]
-				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-					className: "text-[11px] text-amber-300/90 text-center py-2",
-					children: [scannerError, " — paste an invite link or IP below"]
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "rounded-xl bg-white/[0.06] p-3 text-center space-y-1.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TriangleAlert, { className: "w-5 h-5 text-amber-300 mx-auto" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-[11px] font-medium text-amber-200",
+							children: scannerError
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-[10px] text-neutral-400 leading-snug",
+							children: "Enable camera access in Android settings, or paste your PC's invite link below."
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: handleScanAgain,
+							className: "inline-flex items-center gap-1 px-2.5 py-1 mt-1 rounded-lg bg-white/10 hover:bg-white/15 text-[10px] font-medium text-neutral-200 cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-2.5 h-2.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Retry Camera" })]
+						})
+					]
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 					className: "text-[10px] text-neutral-400 text-center leading-tight px-1",
-					children: "Camera scans QR codes on-device only. No images are saved or uploaded."
+					children: "Hold steady 15–25 cm from the screen. Camera runs on-device only — nothing is saved."
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
 					onSubmit: handleManualSubmit,
@@ -46104,14 +46929,21 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 						type: "text",
 						value: manualInput,
 						onChange: (e) => setManualInput(e.target.value),
-						placeholder: "https:// link or IP...",
-						className: "flex-1 min-w-0 px-2.5 py-1.5 bg-white/[0.07] text-xs text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
+						placeholder: "Paste invite link or IP...",
+						autoComplete: "off",
+						spellCheck: false,
+						className: "flex-1 min-w-0 px-2.5 py-1.5 bg-white/[0.07] text-[11px] text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "submit",
 						disabled: !manualInput.trim(),
+						title: "Connect",
 						className: "p-1.5 bg-white/15 hover:bg-white/25 disabled:opacity-30 text-white rounded-xl transition-all cursor-pointer shrink-0",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3.5 h-3.5" })
 					})]
+				}),
+				invalidQrNotice && cameraState === "error" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "text-[10px] text-amber-300 text-center",
+					children: invalidQrNotice
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 					type: "button",
@@ -46119,7 +46951,136 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 					className: "w-full py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer",
 					children: "Close"
 				})
-			]
+			] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "space-y-2.5",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-xl bg-white/[0.06] p-2.5 space-y-1.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5 text-[11px] font-medium text-emerald-300",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-3.5 h-3.5 shrink-0" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "QR code scanned" }),
+									scanSummary.hasE2ee && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+										className: "ml-auto inline-flex items-center gap-0.5 text-[9px] text-emerald-300/90 bg-emerald-500/15 px-1.5 py-0.5 rounded-full",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-2.5 h-2.5" }), "E2EE"]
+									})
+								]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5 text-[10px] text-neutral-300 font-mono truncate pl-5",
+								children: [scanSummary.mode === "internet" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-3 h-3 text-sky-300 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wifi, { className: "w-3 h-3 text-amber-300 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "truncate",
+									children: scanSummary.hostLabel
+								})]
+							}),
+							scanSummary.room && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "text-[10px] text-neutral-400 pl-5",
+								children: [
+									"Room ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "font-mono text-neutral-200 font-semibold",
+										children: scanSummary.room
+									}),
+									scanSummary.hasPin ? " · PIN included" : ""
+								]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: `rounded-xl p-3 text-center space-y-1.5 border ${activePhase === "connected" ? "bg-emerald-500/15 border-emerald-400/30" : activePhase === "waiting-for-peer" ? "bg-amber-500/10 border-amber-400/25" : activePhase === "connecting" ? "bg-white/[0.05] border-white/10" : "bg-red-500/12 border-red-400/30"}`,
+						children: [
+							activePhase === "connecting" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-6 h-6 animate-spin text-emerald-400 mx-auto" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-xs font-semibold text-neutral-100",
+									children: freshFeedback?.label || (scanSummary.mode === "internet" ? "Connecting over internet..." : "Connecting on Wi-Fi...")
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[10px] text-neutral-400 leading-snug",
+									children: elapsedSec >= 5 ? `Still trying (${elapsedSec}s) — checking server handshake...` : `Reaching ${scanSummary.mode === "internet" ? "encrypted relay" : "PC on local network"} (${elapsedSec}s)`
+								})
+							] }),
+							activePhase === "connected" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-6 h-6 text-emerald-400 mx-auto" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-xs font-semibold text-emerald-300",
+									children: freshFeedback?.label || "Synced with PC!"
+								}),
+								freshFeedback?.detail && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[10px] text-emerald-200/80 leading-snug",
+									children: freshFeedback.detail
+								})
+							] }),
+							activePhase === "waiting-for-peer" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Globe, { className: "w-6 h-6 text-amber-300 mx-auto animate-pulse" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-xs font-semibold text-amber-200",
+									children: freshFeedback?.label || "Waiting for PC..."
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[10px] text-neutral-300 leading-snug",
+									children: freshFeedback?.detail || "Connected to the room, but your PC is not online here yet. Keep your PC open or re-scan its latest QR code."
+								})
+							] }),
+							(activePhase === "error" || activePhase === "auth-error" || activePhase === "blocked-cleartext") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TriangleAlert, { className: "w-6 h-6 text-red-400 mx-auto" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-xs font-semibold text-red-300",
+									children: freshFeedback?.label || "Could not connect"
+								}),
+								freshFeedback?.detail && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "text-[10px] text-neutral-300 leading-snug",
+									children: freshFeedback.detail
+								})
+							] })
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-1.5",
+						children: [
+							activePhase !== "connected" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: handleScanAgain,
+								className: "flex-1 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-[11px] font-medium text-neutral-200 flex items-center justify-center gap-1 transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Scan Again" })]
+							}),
+							(activePhase === "error" || activePhase === "connecting") && elapsedSec >= 4 && onRetryConnect && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => {
+									setScanStartedAt(Date.now());
+									setElapsedSec(0);
+									onRetryConnect();
+								},
+								className: "flex-1 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 active:scale-[0.98] text-[11px] font-medium text-white flex items-center justify-center gap-1 transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Retry" })]
+							}),
+							(activePhase === "waiting-for-peer" || activePhase === "connected") && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: onClose,
+								className: "flex-1 py-1.5 rounded-xl bg-emerald-600/80 hover:bg-emerald-600 active:scale-[0.98] text-[11px] font-semibold text-white transition-all cursor-pointer",
+								children: "Done"
+							}),
+							activePhase === "auth-error" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: onClose,
+								className: "flex-1 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 active:scale-[0.98] text-[11px] font-semibold text-white transition-all cursor-pointer",
+								children: "Enter PIN"
+							})
+						]
+					}),
+					(activePhase === "error" || activePhase === "blocked-cleartext") && onOpenTroubleshoot && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => {
+							onClose();
+							onOpenTroubleshoot();
+						},
+						className: "w-full py-1 text-[10px] text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer",
+						children: "Open Connection Setup"
+					})
+				]
+			})]
 		})
 	});
 };
@@ -46794,6 +47755,31 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, sessionId = "DE
 	const [updateMsg, setUpdateMsg] = (0, import_react.useState)(null);
 	const [showRepoInput, setShowRepoInput] = (0, import_react.useState)(false);
 	const [repoInput, setRepoInput] = (0, import_react.useState)("");
+	const [saveLocation, setSaveLocation] = (0, import_react.useState)({
+		mode: "browser",
+		label: "Downloads",
+		isCustom: false,
+		canChange: false
+	});
+	const [pickingFolder, setPickingFolder] = (0, import_react.useState)(false);
+	(0, import_react.useEffect)(() => {
+		if (!isOpen) return;
+		let active = true;
+		getEffectiveSaveLocation().then((info) => {
+			if (active) setSaveLocation(info);
+		});
+		const onNativeFolderChanged = () => {
+			setPickingFolder(false);
+			getEffectiveSaveLocation().then((info) => {
+				if (active) setSaveLocation(info);
+			});
+		};
+		window.addEventListener("notejotter:save-location-changed", onNativeFolderChanged);
+		return () => {
+			active = false;
+			window.removeEventListener("notejotter:save-location-changed", onNativeFolderChanged);
+		};
+	}, [isOpen]);
 	(0, import_react.useEffect)(() => {
 		if (isOpen) {
 			setEditIp(lanIp);
@@ -46924,7 +47910,7 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, sessionId = "DE
 					className: "flex items-center justify-center gap-1.5",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 						className: "text-xs font-semibold text-neutral-200 tracking-tight",
-						children: "Connection"
+						children: "Settings"
 					}), e2eeEnabled && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3 h-3 text-emerald-400" })]
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
@@ -47033,6 +48019,88 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, sessionId = "DE
 						})
 					]
 				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "pt-2 border-t border-white/[0.08] space-y-1.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between px-0.5 text-[10px] text-neutral-400",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+							className: "inline-flex items-center gap-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderOpen, { className: "w-2.5 h-2.5 text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Save files to" })]
+						}), saveLocation.canChange && (saveLocation.isCustom || saveLocation.mode === "subfolder") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: async () => {
+								const reset = await resetNativeSaveLocation();
+								if (reset) setSaveLocation(reset);
+							},
+							className: "inline-flex items-center gap-0.5 text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-2.5 h-2.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Default" })]
+						})]
+					}), saveLocation.presets && saveLocation.canChange ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "grid grid-cols-2 gap-1 p-0.5 bg-white/[0.06] rounded-xl",
+							children: saveLocation.presets.map((preset) => {
+								const isActive = preset.id === "downloads" && saveLocation.mode === "default" || preset.id === "downloads_notejotter" && saveLocation.mode === "subfolder";
+								return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: async () => {
+										const updated = await setAndroidSavePreset(preset.id);
+										if (updated) setSaveLocation(updated);
+									},
+									className: `py-1 px-1.5 rounded-lg text-[10px] font-medium truncate transition-all cursor-pointer ${isActive ? "bg-white/18 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
+									children: preset.id === "downloads" ? "Downloads" : "NoteJotter"
+								}, preset.id);
+							})
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-1.5 bg-white/[0.07] rounded-xl px-2.5 py-1.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-[10px] font-mono text-neutral-200 truncate min-w-0 flex-1",
+								title: saveLocation.label,
+								children: saveLocation.label
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								disabled: pickingFolder,
+								onClick: async () => {
+									setPickingFolder(true);
+									const updated = await pickNativeSaveFolder();
+									if (updated) {
+										setSaveLocation(updated);
+										setPickingFolder(false);
+									} else setTimeout(() => setPickingFolder(false), 1500);
+								},
+								className: "px-2 py-0.5 rounded-md bg-white/12 hover:bg-white/22 active:scale-95 text-[10px] font-medium text-white shrink-0 transition-all cursor-pointer",
+								children: pickingFolder ? "Opening..." : "Choose"
+							})]
+						})]
+					}) : saveLocation.canChange ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between gap-1.5 bg-white/[0.07] rounded-xl px-2.5 py-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[10px] font-mono text-neutral-200 truncate min-w-0 flex-1",
+							title: saveLocation.fullPath || saveLocation.label,
+							children: saveLocation.label
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							disabled: pickingFolder,
+							onClick: async () => {
+								setPickingFolder(true);
+								const updated = await pickNativeSaveFolder();
+								if (updated) setSaveLocation(updated);
+								setPickingFolder(false);
+							},
+							className: "px-2 py-0.5 rounded-md bg-white/12 hover:bg-white/22 active:scale-95 text-[10px] font-medium text-white shrink-0 transition-all cursor-pointer",
+							children: pickingFolder ? "..." : "Change"
+						})]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between gap-1.5 bg-white/[0.05] rounded-xl px-2.5 py-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[10px] font-mono text-neutral-300 truncate",
+							children: "Downloads"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[9px] text-neutral-500 shrink-0",
+							children: "Browser default"
+						})]
+					})]
+				}),
 				onCheckForUpdates && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "pt-2 border-t border-white/[0.08] space-y-1.5",
 					children: [
@@ -47090,7 +48158,225 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, sessionId = "DE
 		})
 	});
 };
+// src/components/FilePreviewModal.tsx
+var MAX_TEXT_PREVIEW_BYTES = 2097152;
+var FilePreviewModal = ({ isOpen, file, savedRecord, previewUrl, onClose, onOpenOnDevice, onRevealInFolder, onRedownload }) => {
+	const [zoomed, setZoomed] = (0, import_react.useState)(false);
+	const [textContent, setTextContent] = (0, import_react.useState)(null);
+	const [textLoading, setTextLoading] = (0, import_react.useState)(false);
+	const [mediaError, setMediaError] = (0, import_react.useState)(false);
+	const safeName = file ? sanitizeFilename(savedRecord?.name || file.name) : "";
+	const effectiveMime = savedRecord?.mime || file?.mime || "application/octet-stream";
+	const kind = file ? inferPreviewKind(effectiveMime, safeName) : "other";
+	const activeUrl = previewUrl || savedRecord?.objectUrl || null;
+	const canOpenNative = Boolean(savedRecord && hasNativeFileOpenSupport(savedRecord) && onOpenOnDevice);
+	const canRevealNative = Boolean(savedRecord && hasNativeRevealSupport(savedRecord) && onRevealInFolder);
+	(0, import_react.useEffect)(() => {
+		setZoomed(false);
+		setMediaError(false);
+		setTextContent(null);
+		setTextLoading(false);
+		if (!isOpen || !file || kind !== "text" || !activeUrl) return;
+		if (file.size > MAX_TEXT_PREVIEW_BYTES) return;
+		let cancelled = false;
+		setTextLoading(true);
+		fetch(activeUrl).then((res) => res.text()).then((txt) => {
+			if (!cancelled) {
+				setTextContent(txt);
+				setTextLoading(false);
+			}
+		}).catch(() => {
+			if (!cancelled) {
+				setTextLoading(false);
+				setMediaError(true);
+			}
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [
+		isOpen,
+		file,
+		kind,
+		activeUrl
+	]);
+	(0, import_react.useEffect)(() => {
+		if (!isOpen) return;
+		const onKeyDown = (e) => {
+			if (e.key === "Escape") onClose();
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [isOpen, onClose]);
+	if (!isOpen || !file) return null;
+	const isLocal = Boolean(file.isLocal);
+	const locationLabel = savedRecord?.locationLabel || "Downloads";
+	const FallbackIcon = kind === "image" ? Image$1 : kind === "video" ? Film : kind === "audio" ? Music : kind === "pdf" || kind === "text" ? FileText : /\.(zip|rar|7z|tar|gz)$/i.test(safeName) ? FileArchive : File$1;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/80 backdrop-blur-sm animate-in fade-in select-none",
+		onClick: onClose,
+		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "w-full max-w-[520px] max-h-[90vh] flex flex-col bg-[#1c1c1e]/95 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden text-neutral-100",
+			onClick: (e) => e.stopPropagation(),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "px-3.5 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 min-w-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "min-w-0 flex-1",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs font-semibold text-neutral-100 truncate leading-tight",
+							title: safeName,
+							children: safeName
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "text-[10px] text-neutral-400 leading-tight mt-0.5 truncate",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "font-mono tabular-nums",
+									children: formatFileSize(file.size)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									"aria-hidden": "true",
+									children: " · "
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isLocal ? "Shared from this device" : `Saved in ${locationLabel}` })
+							]
+						})]
+					}), kind === "image" && activeUrl && !mediaError && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => setZoomed((z) => !z),
+						title: zoomed ? "Fit to screen" : "Zoom in",
+						className: "px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-white/15 active:scale-95 text-[10px] font-medium text-neutral-200 inline-flex items-center gap-1 shrink-0 cursor-pointer transition-all",
+						children: [zoomed ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ZoomOut, { className: "w-3 h-3" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ZoomIn, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: zoomed ? "Fit" : "Zoom" })]
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "flex-1 min-h-[180px] max-h-[62vh] overflow-auto bg-black/45 flex items-center justify-center p-2.5",
+					children: kind === "image" && activeUrl && !mediaError ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+						src: activeUrl,
+						alt: safeName,
+						onError: () => setMediaError(true),
+						onClick: () => setZoomed((z) => !z),
+						className: zoomed ? "max-w-none max-h-none cursor-zoom-out rounded-lg" : "max-w-full max-h-[58vh] object-contain cursor-zoom-in rounded-lg"
+					}) : kind === "video" && activeUrl && !mediaError ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+						src: activeUrl,
+						controls: true,
+						playsInline: true,
+						onError: () => setMediaError(true),
+						className: "w-full max-h-[58vh] rounded-lg bg-black outline-none"
+					}) : kind === "audio" && activeUrl && !mediaError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "w-full max-w-[360px] py-6 px-3 flex flex-col items-center gap-4",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "w-14 h-14 rounded-2xl bg-white/[0.08] flex items-center justify-center text-emerald-400",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Music, { className: "w-7 h-7 stroke-[1.6]" })
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("audio", {
+							src: activeUrl,
+							controls: true,
+							onError: () => setMediaError(true),
+							className: "w-full"
+						})]
+					}) : kind === "text" && activeUrl && !mediaError && file.size <= MAX_TEXT_PREVIEW_BYTES ? textLoading ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "py-10 flex items-center gap-2 text-xs text-neutral-400",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-4 h-4 animate-spin" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Loading preview..." })]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("pre", {
+						className: "w-full h-full max-h-[56vh] overflow-auto p-3 rounded-xl bg-[#111113] text-neutral-200 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words select-text text-left",
+						children: textContent ?? ""
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "py-8 px-4 flex flex-col items-center text-center gap-2.5 max-w-[300px]",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "w-12 h-12 rounded-2xl bg-white/[0.08] flex items-center justify-center text-neutral-300",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FallbackIcon, { className: "w-6 h-6 stroke-[1.6]" })
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs font-medium text-neutral-200",
+								children: mediaError ? "Preview unavailable for this format" : kind === "pdf" ? "Ready to open in your PDF viewer" : !activeUrl && !isLocal ? "Saved on your device" : "No inline preview for this file type"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-[11px] text-neutral-400 leading-snug",
+								children: canOpenNative ? `Tap Open in App to view it straight from ${locationLabel}.` : isLocal ? "This file is attached from your device and ready to stream." : `Check your ${locationLabel} folder to open it in your default app.`
+							})]
+						})]
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "p-3 border-t border-white/[0.08] flex flex-wrap items-center justify-end gap-1.5",
+					children: [
+						!isLocal && onRedownload && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => {
+								onClose();
+								onRedownload(file);
+							},
+							className: "mr-auto px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/12 active:scale-[0.98] text-[11px] font-medium text-neutral-300 inline-flex items-center gap-1 transition-all cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Save copy" })]
+						}),
+						canRevealNative && savedRecord && onRevealInFolder && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => onRevealInFolder(savedRecord),
+							className: "px-2.5 py-1.5 rounded-xl bg-white/[0.08] hover:bg-white/15 active:scale-[0.98] text-[11px] font-medium text-neutral-200 inline-flex items-center gap-1 transition-all cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderOpen, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Folder" })]
+						}),
+						canOpenNative && savedRecord && onOpenOnDevice && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: () => onOpenOnDevice(file, savedRecord),
+							className: "px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-[11px] font-semibold text-white inline-flex items-center gap-1 transition-all cursor-pointer",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open in App" })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: onClose,
+							className: "px-3.5 py-1.5 rounded-xl bg-white/12 hover:bg-white/20 active:scale-[0.98] text-[11px] font-medium text-neutral-100 transition-all cursor-pointer",
+							children: "Close"
+						})
+					]
+				})
+			]
+		})
+	});
+};
 // src/App.tsx
+var DEFAULT_CLOUD_RELAY_URL = "https://ais-pre-5ga5gh2ezzkhy2wdf5imkd-637685010854.europe-west3.run.app".trim().replace(/\/+$/, "");
+var SAVED_FILES_STORAGE_KEY = "notejotter_saved_files";
+var MAX_STORED_SAVED_FILES = 80;
+function loadPersistedSavedFiles() {
+	if (typeof window === "undefined") return {};
+	try {
+		const raw = localStorage.getItem(SAVED_FILES_STORAGE_KEY);
+		if (!raw) return {};
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object") return {};
+		const out = {};
+		for (const [id, rec] of Object.entries(parsed)) if (rec && typeof rec.fileId === "string" && typeof rec.name === "string") out[id] = {
+			fileId: rec.fileId,
+			name: rec.name,
+			mime: typeof rec.mime === "string" ? rec.mime : "application/octet-stream",
+			size: Number(rec.size || 0),
+			savedAt: Number(rec.savedAt || Date.now()),
+			locationLabel: typeof rec.locationLabel === "string" ? rec.locationLabel : "Downloads",
+			androidUri: typeof rec.androidUri === "string" ? rec.androidUri : void 0,
+			electronSavedId: typeof rec.electronSavedId === "string" ? rec.electronSavedId : void 0
+		};
+		return out;
+	} catch {
+		return {};
+	}
+}
+function persistSavedFiles(records) {
+	try {
+		const sorted = Object.values(records).sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, MAX_STORED_SAVED_FILES);
+		const serializable = {};
+		for (const rec of sorted) serializable[rec.fileId] = {
+			fileId: rec.fileId,
+			name: rec.name,
+			mime: rec.mime,
+			size: rec.size,
+			savedAt: rec.savedAt,
+			locationLabel: rec.locationLabel,
+			androidUri: rec.androidUri,
+			electronSavedId: rec.electronSavedId
+		};
+		safeStorageSet(SAVED_FILES_STORAGE_KEY, JSON.stringify(serializable));
+	} catch {}
+}
 function buildWebSocketUrl(rawHost, port) {
 	const trimmed = (rawHost || "").trim();
 	if (trimmed.startsWith("wss://") || trimmed.startsWith("ws://")) return trimmed;
@@ -47360,6 +48646,18 @@ function App() {
 	});
 	const [buzzNotification, setBuzzNotification] = (0, import_react.useState)(null);
 	const [statusToast, setStatusToast] = (0, import_react.useState)(null);
+	const [cloudRelayUrl, setCloudRelayUrl] = (0, import_react.useState)(() => {
+		if (typeof window !== "undefined") {
+			const saved = (localStorage.getItem("clipsync_relay_url") || "").trim().replace(/\/+$/, "");
+			if (saved && /^https:\/\//i.test(saved)) return saved;
+		}
+		return DEFAULT_CLOUD_RELAY_URL;
+	});
+	const [connectionFeedback, setConnectionFeedback] = (0, import_react.useState)(() => ({
+		phase: "idle",
+		label: "",
+		updatedAt: Date.now()
+	}));
 	const wsRef = (0, import_react.useRef)(null);
 	const textDebounceRef = (0, import_react.useRef)(null);
 	const autoSaveTimerRef = (0, import_react.useRef)(null);
@@ -47372,11 +48670,15 @@ function App() {
 	const e2eeKeyRef = (0, import_react.useRef)(e2eeKey);
 	const e2eeEnabledRef = (0, import_react.useRef)(e2eeEnabled);
 	const remotePcTargetRef = (0, import_react.useRef)(remotePcTarget);
+	const pinRef = (0, import_react.useRef)(pin);
 	const [sharedFiles, setSharedFiles] = (0, import_react.useState)([]);
 	const [fileTransfers, setFileTransfers] = (0, import_react.useState)({});
+	const [savedFiles, setSavedFiles] = (0, import_react.useState)(() => loadPersistedSavedFiles());
+	const [previewState, setPreviewState] = (0, import_react.useState)(null);
 	const p2pManagerRef = (0, import_react.useRef)(null);
 	const localOffersRef = (0, import_react.useRef)([]);
 	const lastWireFilesRef = (0, import_react.useRef)([]);
+	const savedFilesRef = (0, import_react.useRef)(savedFiles);
 	const roomScopeRef = (0, import_react.useRef)("");
 	(0, import_react.useEffect)(() => {
 		e2eeKeyRef.current = e2eeKey;
@@ -47388,7 +48690,14 @@ function App() {
 	(0, import_react.useEffect)(() => {
 		remotePcTargetRef.current = remotePcTarget;
 	}, [remotePcTarget]);
+	(0, import_react.useEffect)(() => {
+		pinRef.current = pin;
+	}, [pin]);
+	(0, import_react.useEffect)(() => {
+		savedFilesRef.current = savedFiles;
+	}, [savedFiles]);
 	const isE2eeActive = Boolean(e2eeEnabled && e2eeKey.trim() && isWebCryptoAvailable());
+	const isInternetRoom = isHostedHttpsBrowser() || Boolean(remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host));
 	const encryptForWire = (0, import_react.useCallback)(async (plaintext) => {
 		if (!plaintext) return "";
 		if (!e2eeEnabledRef.current || !e2eeKeyRef.current.trim() || !isWebCryptoAvailable()) return plaintext;
@@ -47486,6 +48795,21 @@ function App() {
 					[progress.fileId]: progress
 				}));
 			},
+			onFileSaved: (record) => {
+				setSavedFiles((prev) => {
+					const existing = prev[record.fileId];
+					if (existing?.objectUrl && existing.objectUrl !== record.objectUrl) try {
+						URL.revokeObjectURL(existing.objectUrl);
+					} catch {}
+					const next = {
+						...prev,
+						[record.fileId]: record
+					};
+					savedFilesRef.current = next;
+					persistSavedFiles(next);
+					return next;
+				});
+			},
 			onNotify: (message, tone) => {
 				showToast(message, tone);
 			}
@@ -47496,6 +48820,9 @@ function App() {
 	(0, import_react.useEffect)(() => {
 		return () => {
 			p2pManagerRef.current?.clearAll();
+			for (const rec of Object.values(savedFilesRef.current)) if (rec.objectUrl) try {
+				URL.revokeObjectURL(rec.objectUrl);
+			} catch {}
 		};
 	}, []);
 	(0, import_react.useEffect)(() => {
@@ -47607,13 +48934,122 @@ function App() {
 			fileId
 		}));
 	}, []);
-	const handleDownloadFile = (0, import_react.useCallback)((offer) => {
+	const closeFilePreview = (0, import_react.useCallback)(() => {
+		setPreviewState((prev) => {
+			if (prev?.localObjectUrl) try {
+				URL.revokeObjectURL(prev.localObjectUrl);
+			} catch {}
+			return null;
+		});
+	}, []);
+	const clearStaleSavedRecord = (0, import_react.useCallback)((fileId) => {
+		setSavedFiles((prev) => {
+			if (!(fileId in prev)) return prev;
+			const old = prev[fileId];
+			if (old?.objectUrl) try {
+				URL.revokeObjectURL(old.objectUrl);
+			} catch {}
+			const next = { ...prev };
+			delete next[fileId];
+			savedFilesRef.current = next;
+			persistSavedFiles(next);
+			return next;
+		});
+		setFileTransfers((prev) => {
+			if (prev[fileId]?.status !== "done") return prev;
+			const next = { ...prev };
+			delete next[fileId];
+			return next;
+		});
+	}, []);
+	const handleOpenOnDevice = (0, import_react.useCallback)(async (file, record) => {
+		const res = await openNativeSavedFile(record);
+		if (res.ok) {
+			if (res.revealedOnly) showToast("Shown in folder for safety", "info");
+			return;
+		}
+		if (res.missing) {
+			clearStaleSavedRecord(file.id);
+			closeFilePreview();
+			showToast("File moved or deleted — tap Download to save again", "info");
+			return;
+		}
+		showToast(res.reason || `Saved in ${record.locationLabel}`, "info");
+	}, [
+		clearStaleSavedRecord,
+		closeFilePreview,
+		showToast
+	]);
+	const handleRevealInFolder = (0, import_react.useCallback)(async (record) => {
+		const res = await revealNativeSavedFile(record);
+		if (!res.ok) {
+			if (res.missing) {
+				clearStaleSavedRecord(record.fileId);
+				closeFilePreview();
+				showToast("File moved or deleted — tap Download to save again", "info");
+			} else showToast(res.reason || "Could not open folder", "info");
+		}
+	}, [
+		clearStaleSavedRecord,
+		closeFilePreview,
+		showToast
+	]);
+	const handleOpenFile = (0, import_react.useCallback)(async (offer) => {
+		if (offer.isLocal) {
+			const localFile = p2pManagerRef.current?.getLocalFile(offer.id);
+			if (!localFile) {
+				showToast("File is no longer loaded in this session", "info");
+				return;
+			}
+			const kind = inferPreviewKind(localFile.type || offer.mime, offer.name);
+			let localObjectUrl;
+			if (kind === "image" || kind === "video" || kind === "audio" || kind === "text") {
+				const safeMime = getSafePreviewMime(localFile.type || offer.mime, offer.name);
+				const typedBlob = localFile.type === safeMime ? localFile : new Blob([localFile], { type: safeMime });
+				localObjectUrl = URL.createObjectURL(typedBlob);
+			}
+			setPreviewState((prev) => {
+				if (prev?.localObjectUrl) try {
+					URL.revokeObjectURL(prev.localObjectUrl);
+				} catch {}
+				return {
+					file: offer,
+					localObjectUrl
+				};
+			});
+			return;
+		}
+		const record = savedFilesRef.current[offer.id];
+		const kind = inferPreviewKind(record?.mime || offer.mime, record?.name || offer.name);
+		if (Boolean(record?.objectUrl && (kind === "image" || kind === "video" || kind === "audio" || kind === "text"))) {
+			setPreviewState({ file: offer });
+			return;
+		}
+		if (record && hasNativeFileOpenSupport(record)) {
+			const res = await openNativeSavedFile(record);
+			if (res.ok) {
+				if (res.revealedOnly) showToast("Shown in folder for safety", "info");
+				return;
+			}
+			if (res.missing) {
+				clearStaleSavedRecord(offer.id);
+				showToast("File moved or deleted — tap Download to save again", "info");
+				return;
+			}
+		}
+		setPreviewState({ file: offer });
+	}, [clearStaleSavedRecord, showToast]);
+	const handleDownloadFile = (0, import_react.useCallback)((offer, forceRedownload = false) => {
+		if (!forceRedownload && !offer.isLocal && savedFilesRef.current[offer.id]) {
+			handleOpenFile(offer);
+			return;
+		}
 		if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
 			showToast("Connect to room first to download", "info");
 			return;
 		}
-		p2pManagerRef.current?.requestDownload(offer.id, offer.name, offer.size, offer.senderDeviceId);
-	}, [showToast]);
+		p2pManagerRef.current?.requestDownload(offer.id, offer.name, offer.size, offer.senderDeviceId, offer.mime);
+	}, [handleOpenFile, showToast]);
 	const handleCancelTransfer = (0, import_react.useCallback)((transferId) => {
 		p2pManagerRef.current?.cancelTransfer(transferId);
 	}, []);
@@ -47629,6 +49065,7 @@ function App() {
 			setIsElectron(true);
 			electronAPI.getLocalInfo().then((info) => {
 				if (info?.allIps && Array.isArray(info.allIps)) setAllIps(info.allIps);
+				if (Boolean(remotePcTargetRef.current || localStorage.getItem("clipsync_remote_target"))) return;
 				if (info?.ip && info.ip !== "127.0.0.1") {
 					setLanIp(info.ip);
 					safeStorageSet("clipsync_lan_ip", info.ip);
@@ -47638,15 +49075,19 @@ function App() {
 					safeStorageSet("clipsync_lan_port", String(info.port));
 				}
 				if (info?.pin) {
+					pinRef.current = info.pin;
 					setPin(info.pin);
 					safeStorageSet("clipsync_pin", info.pin);
 				}
 			}).catch(console.error);
 			const unsubPort = electronAPI.onPortUpdated?.((newPort) => {
+				if (remotePcTargetRef.current) return;
 				setLanPort(newPort);
 				safeStorageSet("clipsync_lan_port", String(newPort));
 			});
 			const unsubPin = electronAPI.onPinUpdated?.((newPin) => {
+				if (remotePcTargetRef.current) return;
+				pinRef.current = newPin;
 				setPin(newPin);
 				safeStorageSet("clipsync_pin", newPin);
 			});
@@ -47726,21 +49167,34 @@ function App() {
 	(0, import_react.useEffect)(() => {
 		let isMounted = true;
 		let heartbeatInterval = null;
+		let handshakeTimeout = null;
+		function clearHandshakeTimer() {
+			if (handshakeTimeout) {
+				clearTimeout(handshakeTimeout);
+				handshakeTimeout = null;
+			}
+		}
 		function connectWs() {
 			const params = new URLSearchParams(window.location.search);
 			const paramHost = params.get("host");
 			const paramPort = params.get("port");
 			const storedIp = localStorage.getItem("clipsync_lan_ip");
 			const storedPort = localStorage.getItem("clipsync_lan_port");
-			let targetHost = paramHost || storedIp || lanIp;
-			let targetPort = paramPort ? parseInt(paramPort, 10) : storedPort ? parseInt(storedPort, 10) : lanPort;
+			const targetHost = paramHost || storedIp || lanIp;
+			const targetPort = paramPort ? parseInt(paramPort, 10) : storedPort ? parseInt(storedPort, 10) : lanPort;
 			if ((typeof window !== "undefined" && Boolean(window.Capacitor) || isMobile) && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") && (!storedIp || storedIp === "localhost" || storedIp === "127.0.0.1")) {
 				setNeedsPairing(true);
 				setIsConnected(false);
+				setConnectionFeedback({
+					phase: "needs-pairing",
+					label: "Scan PC QR to connect",
+					updatedAt: Date.now()
+				});
 				return;
 			}
 			setNeedsPairing(false);
 			const isJoiningRemotePc = Boolean(remotePcTarget && remotePcTarget.host);
+			const displayTargetHost = isJoiningRemotePc && remotePcTarget ? remotePcTarget.host : targetHost;
 			let wsUrl = "";
 			if (isJoiningRemotePc && remotePcTarget) wsUrl = buildWebSocketUrl(remotePcTarget.host, remotePcTarget.port);
 			else if (isElectron) wsUrl = `ws://127.0.0.1:${targetPort || 8432}`;
@@ -47748,6 +49202,28 @@ function App() {
 				if (/^(https|wss):\/\//i.test(targetHost) && !targetHost.startsWith(window.location.origin)) wsUrl = buildWebSocketUrl(targetHost, targetPort || 443);
 				else wsUrl = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
 			} else wsUrl = buildWebSocketUrl(targetHost || "127.0.0.1", targetPort);
+			const isSecureWs = /^wss:\/\//i.test(wsUrl);
+			let receivedSync = false;
+			clearHandshakeTimer();
+			setConnectionFeedback({
+				phase: "connecting",
+				label: isSecureWs ? "Connecting over internet..." : "Connecting on local Wi-Fi...",
+				targetHost: displayTargetHost,
+				room: sessionId,
+				isSecure: isSecureWs,
+				updatedAt: Date.now()
+			});
+			handshakeTimeout = setTimeout(() => {
+				if (!receivedSync && isMounted && !suppressReconnectRef.current) setConnectionFeedback({
+					phase: "error",
+					label: "Timed out reaching server",
+					detail: isSecureWs ? "Check your internet connection or verify the server URL." : `Check that both devices are on the same Wi-Fi and PC firewall allows port ${targetPort || 8432}.`,
+					targetHost: displayTargetHost,
+					room: sessionId,
+					isSecure: isSecureWs,
+					updatedAt: Date.now()
+				});
+			}, 1e4);
 			try {
 				const ws = new WebSocket(wsUrl);
 				wsRef.current = ws;
@@ -47781,7 +49257,7 @@ function App() {
 					ws.send(JSON.stringify({
 						type: "join",
 						sessionId,
-						pin,
+						pin: pinRef.current,
 						deviceId,
 						deviceName: deviceInfo.name,
 						deviceType: currentPlatform === "android" ? "mobile" : "desktop",
@@ -47826,16 +49302,29 @@ function App() {
 							return;
 						}
 						if (msg.type === "auth:error") {
+							clearHandshakeTimer();
 							suppressReconnectRef.current = true;
 							setPinErrorMessage(msg.message || "Incorrect PIN");
 							setIsConnected(false);
+							setConnectionFeedback({
+								phase: "auth-error",
+								label: msg.locked ? "Locked temporarily" : "Incorrect PIN",
+								detail: msg.message || "Check the 4-digit PIN on your PC.",
+								targetHost: displayTargetHost,
+								room: sessionId,
+								isSecure: isSecureWs,
+								updatedAt: Date.now()
+							});
 							if (msg.kicked) showToast("Disconnected by host", "info");
 							setIsPinModalOpen(true);
 							return;
 						}
 						if (msg.type === "sync") {
+							receivedSync = true;
+							clearHandshakeTimer();
 							suppressReconnectRef.current = false;
 							if (msg.pin) {
+								pinRef.current = msg.pin;
 								setPin(msg.pin);
 								safeStorageSet("clipsync_pin", msg.pin);
 							}
@@ -47862,8 +49351,9 @@ function App() {
 									safeStorageSet("clipsync_history", JSON.stringify(clips));
 								}
 							}
+							let remoteOnly = [];
 							if (msg.clients && Array.isArray(msg.clients)) {
-								const remoteOnly = msg.clients.filter((c) => c.deviceId !== deviceId);
+								remoteOnly = msg.clients.filter((c) => c.deviceId !== deviceId);
 								setConnectedDevices(remoteOnly);
 							}
 							if (Array.isArray(msg.files)) {
@@ -47873,10 +49363,34 @@ function App() {
 								const pendingLocals = localOffersRef.current.filter((l) => !decodedIds.has(l.id) && p2pManagerRef.current?.hasLocalFile(l.id));
 								setSharedFiles([...pendingLocals, ...decoded]);
 							}
-							if (missingKey) showToast("Encrypted session — scan QR or enter E2EE key in Setup", "info");
-							else if (currentPlatform === "android" || isJoiningRemotePc) showToast(isJoiningRemotePc ? "Synced with remote PC" : "Synced with PC", "success");
+							if (remoteOnly.length > 0) setConnectionFeedback({
+								phase: "connected",
+								label: `Synced with ${remoteOnly[0]?.deviceName || "PC"}`,
+								detail: remoteOnly.length > 1 ? `${remoteOnly.length} devices connected` : "Live sync & P2P files ready",
+								targetHost: displayTargetHost,
+								room: sessionId,
+								isSecure: isSecureWs,
+								peerCount: remoteOnly.length,
+								updatedAt: Date.now()
+							});
+							else setConnectionFeedback({
+								phase: "waiting-for-peer",
+								label: currentPlatform === "android" ? "Waiting for PC..." : "Room ready",
+								detail: sessionId !== "DEFAULT" ? `Connected to room ${sessionId}, but no other device is online yet. Keep your PC open or check the Room ID.` : "Connected to room. Waiting for paired device.",
+								targetHost: displayTargetHost,
+								room: sessionId,
+								isSecure: isSecureWs,
+								peerCount: 0,
+								updatedAt: Date.now()
+							});
+							if (missingKey) showToast("Encrypted session — scan QR or enter E2EE key in Settings", "info");
+							else if (currentPlatform === "android" || isJoiningRemotePc) {
+								if (remoteOnly.length > 0) showToast(isJoiningRemotePc ? "Synced with remote PC" : "Synced with PC", "success");
+								else if (currentPlatform === "android" || !msg.roomCreated) showToast(sessionId !== "DEFAULT" ? `Waiting for PC in room ${sessionId}` : "Waiting for paired device...", "info");
+							}
 						} else if (msg.type === "pin:updated") {
 							if (msg.pin) {
+								pinRef.current = msg.pin;
 								setPin(msg.pin);
 								safeStorageSet("clipsync_pin", msg.pin);
 								showToast(`Pairing PIN updated: ${msg.pin}`, "info");
@@ -47930,7 +49444,30 @@ function App() {
 								}
 							}
 						} else if (msg.type === "presence") {
-							if (msg.clients && Array.isArray(msg.clients)) setConnectedDevices(msg.clients.filter((c) => c.deviceId !== deviceId));
+							if (msg.clients && Array.isArray(msg.clients)) {
+								const remoteOnly = msg.clients.filter((c) => c.deviceId !== deviceId);
+								setConnectedDevices(remoteOnly);
+								if (remoteOnly.length > 0) setConnectionFeedback({
+									phase: "connected",
+									label: `Synced with ${remoteOnly[0]?.deviceName || "PC"}`,
+									detail: remoteOnly.length > 1 ? `${remoteOnly.length} devices connected` : "Live sync & P2P files ready",
+									targetHost: displayTargetHost,
+									room: sessionId,
+									isSecure: isSecureWs,
+									peerCount: remoteOnly.length,
+									updatedAt: Date.now()
+								});
+								else setConnectionFeedback({
+									phase: "waiting-for-peer",
+									label: currentPlatform === "android" ? "Waiting for PC..." : "Room ready",
+									detail: sessionId !== "DEFAULT" ? `Connected to room ${sessionId}, waiting for another device.` : "Connected to room. Waiting for paired device.",
+									targetHost: displayTargetHost,
+									room: sessionId,
+									isSecure: isSecureWs,
+									peerCount: 0,
+									updatedAt: Date.now()
+								});
+							}
 							if (msg.event === "joined" && msg.deviceName && msg.deviceName !== deviceInfo.name) {
 								playSyncChime(soundEnabled);
 								showToast(`${msg.deviceName} connected`, "success");
@@ -47958,9 +49495,19 @@ function App() {
 				};
 				ws.onclose = () => {
 					if (!isMounted) return;
+					clearHandshakeTimer();
 					setIsConnected(false);
 					if (heartbeatInterval) clearInterval(heartbeatInterval);
 					if (suppressReconnectRef.current) return;
+					if (!receivedSync) setConnectionFeedback({
+						phase: "error",
+						label: "Could not reach server",
+						detail: isSecureWs ? "Unable to reach internet relay — retrying automatically..." : "Could not reach PC on local Wi-Fi — retrying...",
+						targetHost: displayTargetHost,
+						room: sessionId,
+						isSecure: isSecureWs,
+						updatedAt: Date.now()
+					});
 					reconnectTimeoutRef.current = setTimeout(() => {
 						connectWs();
 					}, 3e3);
@@ -47969,12 +49516,23 @@ function App() {
 					ws.close();
 				};
 			} catch (e) {
+				clearHandshakeTimer();
 				console.error("WS Connection initialization error:", e);
+				setConnectionFeedback({
+					phase: "error",
+					label: "Invalid server address",
+					detail: "Check the server address in Settings or re-scan the QR code.",
+					targetHost: displayTargetHost,
+					room: sessionId,
+					isSecure: isSecureWs,
+					updatedAt: Date.now()
+				});
 			}
 		}
 		connectWs();
 		return () => {
 			isMounted = false;
+			clearHandshakeTimer();
 			if (heartbeatInterval) clearInterval(heartbeatInterval);
 			if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
 			if (wsRef.current) wsRef.current.close();
@@ -47989,7 +49547,6 @@ function App() {
 		lanIp,
 		lanPort,
 		isMobile,
-		pin,
 		remotePcTarget,
 		isElectron,
 		encryptForWire,
@@ -48139,6 +49696,7 @@ function App() {
 	const handlePinSubmit = (enteredPin) => {
 		const clean = enteredPin.trim();
 		suppressReconnectRef.current = false;
+		pinRef.current = clean;
 		setPin(clean);
 		safeStorageSet("clipsync_pin", clean);
 		setIsPinModalOpen(false);
@@ -48150,12 +49708,14 @@ function App() {
 		if (!remotePcTarget && window.electronAPI?.regeneratePin) {
 			const newPin = await window.electronAPI.regeneratePin();
 			if (newPin) {
+				pinRef.current = newPin;
 				setPin(newPin);
 				safeStorageSet("clipsync_pin", newPin);
 				showToast(`New PIN: ${newPin}`, "success");
 			}
 		} else {
 			const newPin = generateSecurePinBrowser();
+			pinRef.current = newPin;
 			setPin(newPin);
 			safeStorageSet("clipsync_pin", newPin);
 			if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
@@ -48206,11 +49766,14 @@ function App() {
 	const handleRegenerateRoom = () => {
 		const freshRoom = generateSecureRoomId();
 		const freshPin = generateSecurePinBrowser();
+		const keepElectronInternetRelay = Boolean(isElectron && remotePcTargetRef.current?.host && /^(https|wss):\/\//i.test(remotePcTargetRef.current.host));
 		suppressReconnectRef.current = false;
-		setRemotePcTarget(null);
-		try {
-			localStorage.removeItem("clipsync_remote_target");
-		} catch {}
+		if (!keepElectronInternetRelay) {
+			setRemotePcTarget(null);
+			try {
+				localStorage.removeItem("clipsync_remote_target");
+			} catch {}
+		}
 		if (isHostedHttpsBrowser()) {
 			const hostedPort = window.location.port ? parseInt(window.location.port, 10) : 443;
 			setLanIp(window.location.hostname);
@@ -48220,6 +49783,7 @@ function App() {
 		}
 		setSessionId(freshRoom);
 		safeStorageSet("clipsync_room", freshRoom);
+		pinRef.current = freshPin;
 		setPin(freshPin);
 		safeStorageSet("clipsync_pin", freshPin);
 		if (isWebCryptoAvailable()) try {
@@ -48237,6 +49801,52 @@ function App() {
 		setConnectedDevices([]);
 		setWsRetryTrigger((prev) => prev + 1);
 		showToast(`New room: ${freshRoom}`, "success");
+	};
+	const handleStartInternetHost = (rawRelayUrl) => {
+		const candidate = (rawRelayUrl || cloudRelayUrl || DEFAULT_CLOUD_RELAY_URL).trim();
+		if (!candidate) return;
+		let origin = "";
+		let port = 443;
+		try {
+			const normalized = (/^(https?|wss?):\/\//i.test(candidate) ? candidate : `https://${candidate}`).replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+			const parsed = new URL(normalized);
+			if (parsed.protocol !== "https:") {
+				showToast("Internet relay must use https://", "info");
+				return;
+			}
+			origin = parsed.origin;
+			port = parsed.port ? parseInt(parsed.port, 10) : 443;
+		} catch {
+			showToast("Enter a valid https:// relay URL", "info");
+			return;
+		}
+		const freshRoom = generateSecureRoomId();
+		const freshPin = generateSecurePinBrowser();
+		const nextTarget = {
+			host: origin,
+			port
+		};
+		suppressReconnectRef.current = false;
+		setCloudRelayUrl(origin);
+		safeStorageSet("clipsync_relay_url", origin);
+		remotePcTargetRef.current = nextTarget;
+		setRemotePcTarget(nextTarget);
+		safeStorageSet("clipsync_remote_target", JSON.stringify(nextTarget));
+		setSessionId(freshRoom);
+		safeStorageSet("clipsync_room", freshRoom);
+		pinRef.current = freshPin;
+		setPin(freshPin);
+		safeStorageSet("clipsync_pin", freshPin);
+		if (isWebCryptoAvailable()) try {
+			const freshKey = generateE2eeKey();
+			setE2eeKey(freshKey);
+			safeStorageSet("clipsync_e2ee_key", freshKey);
+			setE2eeEnabled(true);
+			safeStorageSet("clipsync_e2ee_enabled", "true");
+		} catch {}
+		setConnectedDevices([]);
+		setWsRetryTrigger((prev) => prev + 1);
+		showToast(`Internet room ${freshRoom} ready`, "success");
 	};
 	const handleJoinRemotePc = (targetAddress, targetPin, targetKey, targetRoom) => {
 		const cleanAddr = targetAddress.trim();
@@ -48277,6 +49887,7 @@ function App() {
 			safeStorageSet("clipsync_room", resolvedRoom);
 		}
 		if (resolvedPin) {
+			pinRef.current = resolvedPin;
 			setPin(resolvedPin);
 			safeStorageSet("clipsync_pin", resolvedPin);
 		}
@@ -48293,6 +49904,7 @@ function App() {
 	};
 	const handleReturnToLocalHost = async () => {
 		suppressReconnectRef.current = false;
+		remotePcTargetRef.current = null;
 		setRemotePcTarget(null);
 		try {
 			localStorage.removeItem("clipsync_remote_target");
@@ -48303,6 +49915,7 @@ function App() {
 			try {
 				const info = await window.electronAPI.getLocalInfo();
 				if (info?.pin) {
+					pinRef.current = info.pin;
 					setPin(info.pin);
 					safeStorageSet("clipsync_pin", info.pin);
 				}
@@ -48361,6 +49974,7 @@ function App() {
 					safeStorageSet("clipsync_room", "DEFAULT");
 				}
 				if (scannedPin) {
+					pinRef.current = scannedPin;
 					setPin(scannedPin);
 					safeStorageSet("clipsync_pin", scannedPin);
 				}
@@ -48459,11 +50073,20 @@ function App() {
 			}),
 			!isConnected && !needsPairing && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 				className: "fixed top-12 left-1/2 -translate-x-1/2 z-40",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					onClick: () => setIsTroubleshootOpen(true),
+					className: "px-2.5 py-0.5 bg-[#1c1c1e]/85 hover:bg-[#2c2c2e] text-neutral-200 text-[11px] font-medium rounded-full shadow-md flex items-center gap-1.5 backdrop-blur-xl active:scale-95 transition-all cursor-pointer",
+					title: "Settings",
+					children: connectionFeedback.phase === "connecting" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-3 h-3 text-emerald-400 animate-spin" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Connecting..." })] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: connectionFeedback.phase === "blocked-cleartext" ? "Local Wi-Fi blocked" : "Offline" })] })
+				})
+			}),
+			isConnected && !needsPairing && connectedDevices.length === 0 && (currentPlatform === "android" || Boolean(remotePcTarget && !isElectron)) && !statusToast && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				className: "fixed top-12 left-1/2 -translate-x-1/2 z-40",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 					onClick: () => setIsTroubleshootOpen(true),
 					className: "px-2.5 py-0.5 bg-[#1c1c1e]/85 hover:bg-[#2c2c2e] text-neutral-200 text-[11px] font-medium rounded-full shadow-md flex items-center gap-1.5 backdrop-blur-xl active:scale-95 transition-all cursor-pointer",
-					title: "Connection Setup",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Offline" })]
+					title: "Settings",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Waiting for PC", sessionId !== "DEFAULT" ? ` · ${sessionId}` : ""] })]
 				})
 			}),
 			statusToast && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -48488,6 +50111,7 @@ function App() {
 				lanIp,
 				lanPort,
 				pin,
+				isInternetRoom,
 				onTextChange: handleTextChange,
 				onColorChange: handleColorChange,
 				onFontSizeChange: handleFontSizeChange,
@@ -48502,8 +50126,10 @@ function App() {
 				remoteTypingDevice,
 				sharedFiles,
 				fileTransfers,
+				savedFiles,
 				onAttachFiles: handleAttachFiles,
-				onDownloadFile: handleDownloadFile,
+				onDownloadFile: (file) => handleDownloadFile(file, false),
+				onOpenFile: handleOpenFile,
 				onRemoveFile: handleRemoveFile,
 				onCancelTransfer: handleCancelTransfer
 			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AndroidApp, {
@@ -48527,8 +50153,10 @@ function App() {
 				remoteTypingDevice,
 				sharedFiles,
 				fileTransfers,
+				savedFiles,
 				onAttachFiles: handleAttachFiles,
-				onDownloadFile: handleDownloadFile,
+				onDownloadFile: (file) => handleDownloadFile(file, false),
+				onOpenFile: handleOpenFile,
 				onRemoveFile: handleRemoveFile,
 				onCancelTransfer: handleCancelTransfer
 			}),
@@ -48540,6 +50168,9 @@ function App() {
 				pin,
 				sessionId,
 				isElectron,
+				isConnected,
+				cloudRelayUrl,
+				onStartInternetHost: handleStartInternetHost,
 				allIps,
 				onSelectIp: (ip) => {
 					setLanIp(ip);
@@ -48548,7 +50179,7 @@ function App() {
 					showToast(`PC IP switched to ${ip}`, "info");
 				},
 				onRegeneratePin: handleRegeneratePin,
-				onRegenerateRoom: isHostedHttpsBrowser() ? handleRegenerateRoom : void 0,
+				onRegenerateRoom: isInternetRoom ? handleRegenerateRoom : void 0,
 				isHostedWeb: isHostedHttpsBrowser(),
 				onOpenTroubleshoot: () => setIsTroubleshootOpen(true),
 				connectedClients: connectedDevices.length,
@@ -48566,7 +50197,21 @@ function App() {
 				isOpen: isScannerOpen,
 				onClose: () => setIsScannerOpen(false),
 				onScanSuccess: handleQrScanSuccess,
-				onManualConnect: handleQrScanSuccess
+				onManualConnect: handleQrScanSuccess,
+				connectionFeedback,
+				onOpenTroubleshoot: () => setIsTroubleshootOpen(true),
+				onRetryConnect: () => setWsRetryTrigger((prev) => prev + 1),
+				soundEnabled
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FilePreviewModal, {
+				isOpen: Boolean(previewState),
+				file: previewState?.file || null,
+				savedRecord: previewState?.file ? savedFiles[previewState.file.id] : null,
+				previewUrl: previewState?.localObjectUrl || null,
+				onClose: closeFilePreview,
+				onOpenOnDevice: handleOpenOnDevice,
+				onRevealInFolder: handleRevealInFolder,
+				onRedownload: (file) => handleDownloadFile(file, true)
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PinModal, {
 				isOpen: isPinModalOpen,
@@ -48600,6 +50245,7 @@ function App() {
 					setSessionId(resolvedRoom);
 					safeStorageSet("clipsync_room", resolvedRoom);
 					if (newPin) {
+						pinRef.current = newPin;
 						setPin(newPin);
 						safeStorageSet("clipsync_pin", newPin);
 					}
@@ -48613,7 +50259,7 @@ function App() {
 					}
 					setNeedsPairing(false);
 					setWsRetryTrigger((prev) => prev + 1);
-					showToast("Network settings updated", "success");
+					showToast("Settings updated", "success");
 				},
 				onOpenPrivacy: () => setIsPrivacyOpen(true),
 				appVersion,

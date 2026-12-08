@@ -3,7 +3,7 @@
 // protected by WebRTC DTLS plus optional AES-256-GCM end-to-end encryption.
 // Servers ONLY forward tiny signaling metadata (never store or touch file contents).
 
-import { FileTransferProgress } from '../types';
+import { FileTransferProgress, SavedFileRecord, SaveLocationInfo } from '../types';
 import {
   decryptBinaryChunk,
   encryptBinaryChunk,
@@ -16,6 +16,7 @@ const MAX_BUFFERED_AMOUNT = 2 * 1024 * 1024; // 2 MB pause threshold
 const LOW_BUFFERED_THRESHOLD = 512 * 1024; // 512 KB resume threshold
 const HANDSHAKE_TIMEOUT_MS = 18_000;
 const DISK_STREAM_THRESHOLD = 150 * 1024 * 1024; // Stream directly to disk above 150 MB when supported
+const MAX_IN_APP_PREVIEW_BYTES = 60 * 1024 * 1024; // Cap in-RAM preview buffer at 60 MB to prevent OOM on large videos
 
 const RTC_CONFIG: RTCConfiguration = {
   // Public STUN servers enable direct NAT traversal over the internet;
@@ -47,13 +48,35 @@ interface ActiveSession {
   timeoutId: ReturnType<typeof setTimeout> | null;
   writableStream?: any;
   androidSaveToken?: string;
+  electronSaveToken?: string;
 }
 
 interface AndroidFileBridge {
   beginSave: (fileName: string) => string;
+  beginSaveWithMime?: (fileName: string, mime: string) => string;
   writeChunk: (token: string, base64Chunk: string) => boolean;
   finishSave: (token: string) => boolean;
+  finishSaveDetailed?: (token: string) => string;
   abortSave: (token: string) => void;
+  getSaveLocation?: () => string;
+  setSavePreset?: (preset: string) => string;
+  resetSaveLocation?: () => string;
+  pickSaveFolder?: () => boolean;
+  openSavedFile?: (uri: string, fileName: string, mime: string) => string;
+  savedFileExists?: (uri: string) => boolean;
+}
+
+interface ElectronFileBridge {
+  getSaveLocation?: () => Promise<{ path: string; label: string; isCustom: boolean }>;
+  pickSaveFolder?: () => Promise<{ canceled: boolean; path: string; label: string; isCustom: boolean }>;
+  resetSaveLocation?: () => Promise<{ path: string; label: string; isCustom: boolean }>;
+  beginFileSave?: (fileName: string) => Promise<{ ok: boolean; token?: string; fileName?: string; folderLabel?: string }>;
+  writeFileChunk?: (token: string, base64Chunk: string) => Promise<boolean>;
+  finishFileSave?: (token: string) => Promise<{ ok: boolean; savedId?: string; fileName?: string; folderLabel?: string }>;
+  abortFileSave?: (token: string) => Promise<void>;
+  openSavedFile?: (savedId: string) => Promise<{ ok: boolean; revealedOnly?: boolean; missing?: boolean; reason?: string }>;
+  revealSavedFile?: (savedId: string) => Promise<{ ok: boolean; missing?: boolean; reason?: string }>;
+  checkSavedFile?: (savedId: string) => Promise<{ exists: boolean }>;
 }
 
 function getAndroidFileBridge(): AndroidFileBridge | null {
@@ -71,6 +94,314 @@ function getAndroidFileBridge(): AndroidFileBridge | null {
   return null;
 }
 
+function getElectronFileBridge(): ElectronFileBridge | null {
+  if (typeof window === 'undefined') return null;
+  const api = (window as any).electronAPI;
+  if (
+    api &&
+    api.isElectron &&
+    typeof api.beginFileSave === 'function' &&
+    typeof api.writeFileChunk === 'function' &&
+    typeof api.finishFileSave === 'function' &&
+    typeof api.abortFileSave === 'function'
+  ) {
+    return api as ElectronFileBridge;
+  }
+  return null;
+}
+
+export type FilePreviewKind = 'image' | 'video' | 'audio' | 'text' | 'pdf' | 'other';
+
+function extractExt(name: string): string {
+  const clean = (name || '').trim().toLowerCase();
+  const dot = clean.lastIndexOf('.');
+  if (dot <= 0 || dot >= clean.length - 1) return '';
+  return clean.slice(dot + 1);
+}
+
+export function inferPreviewKind(mime: string, name: string): FilePreviewKind {
+  const lowerMime = (mime || '').trim().toLowerCase().split(';')[0];
+  const ext = extractExt(name);
+
+  // Exclude active SVG scripts from raw inline execution except safe <img> tag
+  if (
+    lowerMime === 'image/jpeg' ||
+    lowerMime === 'image/jpg' ||
+    lowerMime === 'image/png' ||
+    lowerMime === 'image/gif' ||
+    lowerMime === 'image/webp' ||
+    lowerMime === 'image/bmp' ||
+    lowerMime === 'image/avif' ||
+    /^(jpe?g|png|gif|webp|bmp|avif|ico)$/.test(ext)
+  ) {
+    return 'image';
+  }
+  if (
+    lowerMime.startsWith('video/') ||
+    /^(mp4|m4v|webm|mov|ogv|3gp|mkv)$/.test(ext)
+  ) {
+    return 'video';
+  }
+  if (
+    lowerMime.startsWith('audio/') ||
+    /^(mp3|wav|m4a|aac|ogg|opus|flac)$/.test(ext)
+  ) {
+    return 'audio';
+  }
+  if (lowerMime === 'application/pdf' || ext === 'pdf') {
+    return 'pdf';
+  }
+  if (
+    lowerMime === 'text/plain' ||
+    lowerMime === 'text/markdown' ||
+    lowerMime === 'text/csv' ||
+    lowerMime === 'application/json' ||
+    /^(txt|md|markdown|json|csv|log|yml|yaml|ini|xml|ts|tsx|js|jsx|py|java|css|sql|env)$/.test(ext)
+  ) {
+    return 'text';
+  }
+  return 'other';
+}
+
+export function getSafePreviewMime(mime: string, name: string): string {
+  const ext = extractExt(name);
+  const extMap: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    bmp: 'image/bmp',
+    avif: 'image/avif',
+    ico: 'image/x-icon',
+    mp4: 'video/mp4',
+    m4v: 'video/mp4',
+    webm: 'video/webm',
+    mov: 'video/quicktime',
+    ogv: 'video/ogg',
+    '3gp': 'video/3gpp',
+    mkv: 'video/x-matroska',
+    mp3: 'audio/mpeg',
+    wav: 'audio/wav',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    ogg: 'audio/ogg',
+    opus: 'audio/opus',
+    flac: 'audio/flac',
+    pdf: 'application/pdf',
+    txt: 'text/plain; charset=utf-8',
+    md: 'text/plain; charset=utf-8',
+    markdown: 'text/plain; charset=utf-8',
+    csv: 'text/plain; charset=utf-8',
+    log: 'text/plain; charset=utf-8',
+    json: 'text/plain; charset=utf-8',
+    yml: 'text/plain; charset=utf-8',
+    yaml: 'text/plain; charset=utf-8',
+    xml: 'text/plain; charset=utf-8',
+  };
+  if (extMap[ext]) return extMap[ext];
+
+  const lower = (mime || '').trim().toLowerCase().split(';')[0];
+  if (
+    lower &&
+    lower !== 'application/octet-stream' &&
+    lower !== 'text/html' &&
+    lower !== 'application/xhtml+xml' &&
+    lower !== 'image/svg+xml' &&
+    lower !== 'text/javascript' &&
+    lower !== 'application/javascript'
+  ) {
+    if (lower.startsWith('text/')) return 'text/plain; charset=utf-8';
+    return lower;
+  }
+  return 'application/octet-stream';
+}
+
+const ANDROID_PRESETS: Array<{ id: 'downloads' | 'downloads_notejotter'; label: string }> = [
+  { id: 'downloads', label: 'Downloads' },
+  { id: 'downloads_notejotter', label: 'Downloads/NoteJotter' },
+];
+
+function parseAndroidLocationJson(raw: string): SaveLocationInfo {
+  try {
+    const parsed = JSON.parse(raw);
+    const mode =
+      parsed.mode === 'custom'
+        ? 'custom'
+        : parsed.mode === 'subfolder'
+          ? 'subfolder'
+          : 'default';
+    return {
+      mode,
+      label: typeof parsed.label === 'string' && parsed.label ? parsed.label : 'Downloads',
+      isCustom: Boolean(parsed.isCustom || mode === 'custom'),
+      canChange: true,
+      presets: ANDROID_PRESETS,
+    };
+  } catch {
+    return {
+      mode: 'default',
+      label: 'Downloads',
+      isCustom: false,
+      canChange: true,
+      presets: ANDROID_PRESETS,
+    };
+  }
+}
+
+export async function getEffectiveSaveLocation(): Promise<SaveLocationInfo> {
+  const androidBridge = getAndroidFileBridge();
+  if (androidBridge?.getSaveLocation) {
+    try {
+      return parseAndroidLocationJson(androidBridge.getSaveLocation());
+    } catch {}
+  }
+  const electronBridge = getElectronFileBridge();
+  if (electronBridge?.getSaveLocation) {
+    try {
+      const info = await electronBridge.getSaveLocation();
+      return {
+        mode: info.isCustom ? 'custom' : 'default',
+        label: info.label || 'Downloads',
+        fullPath: info.path,
+        isCustom: Boolean(info.isCustom),
+        canChange: true,
+      };
+    } catch {}
+  }
+  return {
+    mode: 'browser',
+    label: 'Downloads',
+    isCustom: false,
+    canChange: false,
+  };
+}
+
+export async function setAndroidSavePreset(
+  preset: 'downloads' | 'downloads_notejotter'
+): Promise<SaveLocationInfo | null> {
+  const androidBridge = getAndroidFileBridge();
+  if (!androidBridge?.setSavePreset) return null;
+  try {
+    return parseAndroidLocationJson(androidBridge.setSavePreset(preset));
+  } catch {
+    return null;
+  }
+}
+
+export async function pickNativeSaveFolder(): Promise<SaveLocationInfo | null> {
+  const androidBridge = getAndroidFileBridge();
+  if (androidBridge?.pickSaveFolder) {
+    try {
+      androidBridge.pickSaveFolder();
+    } catch {}
+    // Android picker delivers result asynchronously via 'notejotter:save-location-changed'
+    return null;
+  }
+  const electronBridge = getElectronFileBridge();
+  if (electronBridge?.pickSaveFolder) {
+    try {
+      const res = await electronBridge.pickSaveFolder();
+      if (!res || res.canceled) return null;
+      return {
+        mode: res.isCustom ? 'custom' : 'default',
+        label: res.label || 'Downloads',
+        fullPath: res.path,
+        isCustom: Boolean(res.isCustom),
+        canChange: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function resetNativeSaveLocation(): Promise<SaveLocationInfo | null> {
+  const androidBridge = getAndroidFileBridge();
+  if (androidBridge?.resetSaveLocation) {
+    try {
+      return parseAndroidLocationJson(androidBridge.resetSaveLocation());
+    } catch {
+      return null;
+    }
+  }
+  const electronBridge = getElectronFileBridge();
+  if (electronBridge?.resetSaveLocation) {
+    try {
+      const res = await electronBridge.resetSaveLocation();
+      return {
+        mode: 'default',
+        label: res.label || 'Downloads',
+        fullPath: res.path,
+        isCustom: false,
+        canChange: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function openNativeSavedFile(
+  record: SavedFileRecord
+): Promise<{ ok: boolean; revealedOnly?: boolean; missing?: boolean; reason?: string }> {
+  const androidBridge = getAndroidFileBridge();
+  if (record.androidUri && androidBridge?.openSavedFile) {
+    try {
+      const raw = androidBridge.openSavedFile(
+        record.androidUri,
+        sanitizeFilename(record.name),
+        record.mime || ''
+      );
+      const parsed = JSON.parse(raw);
+      return {
+        ok: Boolean(parsed.ok),
+        missing: Boolean(parsed.missing),
+        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+      };
+    } catch {
+      return { ok: false, reason: 'Could not open file on device' };
+    }
+  }
+  const electronBridge = getElectronFileBridge();
+  if (record.electronSavedId && electronBridge?.openSavedFile) {
+    try {
+      return await electronBridge.openSavedFile(record.electronSavedId);
+    } catch {
+      return { ok: false, reason: 'Could not open file on desktop' };
+    }
+  }
+  return { ok: false, reason: 'Device viewer unavailable' };
+}
+
+export async function revealNativeSavedFile(
+  record: SavedFileRecord
+): Promise<{ ok: boolean; missing?: boolean; reason?: string }> {
+  const electronBridge = getElectronFileBridge();
+  if (record.electronSavedId && electronBridge?.revealSavedFile) {
+    try {
+      return await electronBridge.revealSavedFile(record.electronSavedId);
+    } catch {
+      return { ok: false, reason: 'Could not open folder' };
+    }
+  }
+  return { ok: false, reason: 'Folder reveal unavailable' };
+}
+
+export function hasNativeFileOpenSupport(record?: SavedFileRecord | null): boolean {
+  if (!record) return false;
+  if (record.androidUri && getAndroidFileBridge()?.openSavedFile) return true;
+  if (record.electronSavedId && getElectronFileBridge()?.openSavedFile) return true;
+  return false;
+}
+
+export function hasNativeRevealSupport(record?: SavedFileRecord | null): boolean {
+  if (!record) return false;
+  return Boolean(record.electronSavedId && getElectronFileBridge()?.revealSavedFile);
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   const SLICE = 0x8000;
   let binary = '';
@@ -86,6 +417,7 @@ export interface P2pFileManagerCallbacks {
   sendRequest: (targetDeviceId: string, fileId: string, transferId: string) => void;
   getE2eeSecret: () => { enabled: boolean; key: string };
   onProgress: (progress: FileTransferProgress) => void;
+  onFileSaved?: (record: SavedFileRecord) => void;
   onNotify?: (message: string, tone: 'success' | 'info') => void;
 }
 
@@ -190,7 +522,8 @@ export class P2pFileManager {
     fileId: string,
     fileName: string,
     fileSize: number,
-    senderDeviceId: string
+    senderDeviceId: string,
+    fileMime = 'application/octet-stream'
   ): Promise<string | null> {
     if (!isWebRtcSupported()) {
       this.callbacks.onNotify?.('Peer-to-peer transfers are unsupported in this browser', 'info');
@@ -198,21 +531,47 @@ export class P2pFileManager {
     }
 
     const safeName = sanitizeFilename(fileName);
+    const previewKind = inferPreviewKind(fileMime, safeName);
+    const safePreviewMime = getSafePreviewMime(fileMime, safeName);
+    const shouldKeepPreviewInRam =
+      (previewKind === 'image' ||
+        previewKind === 'video' ||
+        previewKind === 'audio' ||
+        previewKind === 'text') &&
+      fileSize >= 0 &&
+      fileSize <= MAX_IN_APP_PREVIEW_BYTES;
     const transferId = generateTransferId();
 
-    // Optional direct-to-disk streaming on Android APK (MediaStore Downloads, zero extra permissions)
-    // or on Chromium desktop / Electron for huge files (>150 MB)
+    // Direct-to-disk streaming on Android APK (MediaStore / custom SAF folder),
+    // Electron desktop (configured Downloads folder), or large browser files (>150 MB)
     const androidBridge = getAndroidFileBridge();
+    const electronBridge = !androidBridge ? getElectronFileBridge() : null;
     let androidSaveToken: string | undefined = undefined;
+    let electronSaveToken: string | undefined = undefined;
     let writableStream: any = undefined;
+    let targetLocationLabel = 'Downloads';
+
     if (androidBridge) {
       try {
-        const token = androidBridge.beginSave(safeName);
+        const token =
+          typeof androidBridge.beginSaveWithMime === 'function'
+            ? androidBridge.beginSaveWithMime(safeName, safePreviewMime)
+            : androidBridge.beginSave(safeName);
         if (token) {
           androidSaveToken = token;
         }
       } catch {
         androidSaveToken = undefined;
+      }
+    } else if (electronBridge?.beginFileSave) {
+      try {
+        const started = await electronBridge.beginFileSave(safeName);
+        if (started?.ok && started.token) {
+          electronSaveToken = started.token;
+          if (started.folderLabel) targetLocationLabel = started.folderLabel;
+        }
+      } catch {
+        electronSaveToken = undefined;
       }
     } else if (
       fileSize >= DISK_STREAM_THRESHOLD &&
@@ -223,6 +582,7 @@ export class P2pFileManager {
           suggestedName: safeName,
         });
         writableStream = await handle.createWritable();
+        targetLocationLabel = 'Chosen folder';
       } catch (err: any) {
         if (err?.name === 'AbortError') return null; // user canceled save dialog
         writableStream = undefined;
@@ -244,6 +604,7 @@ export class P2pFileManager {
       timeoutId: null,
       writableStream,
       androidSaveToken,
+      electronSaveToken,
     };
     this.sessions.set(transferId, session);
 
@@ -304,6 +665,8 @@ export class P2pFileManager {
       let startTime = Date.now();
       let lastEmit = 0;
       const memoryChunks: Uint8Array[] = [];
+      const previewChunks: Uint8Array[] = [];
+      let previewBytes = 0;
       let chain = Promise.resolve();
 
       dc.onopen = () => {
@@ -349,23 +712,88 @@ export class P2pFileManager {
                   return;
                 }
                 session.finished = true;
-                let savedToAndroidDownloads = false;
+                let finalLocationLabel = targetLocationLabel;
+                let finalFileName = safeName;
+                let androidUri: string | undefined;
+                let electronSavedId: string | undefined;
+                let previewObjectUrl: string | undefined;
+
                 if (session.androidSaveToken && androidBridge) {
-                  const ok = androidBridge.finishSave(session.androidSaveToken);
+                  const tok = session.androidSaveToken;
                   session.androidSaveToken = undefined;
-                  if (!ok) {
+                  if (typeof androidBridge.finishSaveDetailed === 'function') {
+                    let parsed: any = null;
+                    try {
+                      parsed = JSON.parse(androidBridge.finishSaveDetailed(tok));
+                    } catch {
+                      parsed = null;
+                    }
+                    if (!parsed || !parsed.ok) {
+                      session.finished = false;
+                      this.failSession(session, 'Could not finish saving file on device');
+                      return;
+                    }
+                    if (typeof parsed.uri === 'string' && parsed.uri) androidUri = parsed.uri;
+                    if (typeof parsed.label === 'string' && parsed.label) finalLocationLabel = parsed.label;
+                    if (typeof parsed.fileName === 'string' && parsed.fileName) finalFileName = parsed.fileName;
+                  } else {
+                    const ok = androidBridge.finishSave(tok);
+                    if (!ok) {
+                      session.finished = false;
+                      this.failSession(session, 'Could not finish saving file on device');
+                      return;
+                    }
+                    finalLocationLabel = 'Downloads';
+                  }
+                } else if (session.electronSaveToken && electronBridge?.finishFileSave) {
+                  const tok = session.electronSaveToken;
+                  session.electronSaveToken = undefined;
+                  const res = await electronBridge.finishFileSave(tok);
+                  if (!res || !res.ok) {
                     session.finished = false;
-                    this.failSession(session, 'Could not finish saving file on device');
+                    this.failSession(session, 'Could not finish saving file on desktop');
                     return;
                   }
-                  savedToAndroidDownloads = true;
+                  if (res.savedId) electronSavedId = res.savedId;
+                  if (res.folderLabel) finalLocationLabel = res.folderLabel;
+                  if (res.fileName) finalFileName = res.fileName;
                 } else if (session.writableStream) {
                   await session.writableStream.close();
                   session.writableStream = undefined;
                 } else {
                   triggerSafeBlobDownload(memoryChunks, safeName);
+                  if (shouldKeepPreviewInRam && memoryChunks.length > 0) {
+                    const previewBlob = new Blob(memoryChunks as BlobPart[], {
+                      type: safePreviewMime,
+                    });
+                    previewObjectUrl = URL.createObjectURL(previewBlob);
+                  }
                   memoryChunks.length = 0;
                 }
+
+                if (!previewObjectUrl && shouldKeepPreviewInRam && previewChunks.length > 0) {
+                  try {
+                    const previewBlob = new Blob(previewChunks as BlobPart[], {
+                      type: safePreviewMime,
+                    });
+                    previewObjectUrl = URL.createObjectURL(previewBlob);
+                  } catch {}
+                }
+                previewChunks.length = 0;
+
+                const savedRecord: SavedFileRecord = {
+                  fileId,
+                  name: finalFileName,
+                  mime: safePreviewMime,
+                  size: expectedBytes,
+                  savedAt: Date.now(),
+                  locationLabel: finalLocationLabel,
+                  androidUri,
+                  electronSavedId,
+                  objectUrl: previewObjectUrl,
+                };
+                this.callbacks.onFileSaved?.(savedRecord);
+
                 const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.05);
                 emit({
                   status: 'done',
@@ -375,9 +803,7 @@ export class P2pFileManager {
                   speedBps: Math.round(expectedBytes / elapsedSec),
                 });
                 this.callbacks.onNotify?.(
-                  savedToAndroidDownloads
-                    ? `Saved ${safeName} to Downloads/NoteJotter`
-                    : `Saved ${safeName}`,
+                  `Saved ${finalFileName} to ${finalLocationLabel}`,
                   'success'
                 );
                 this.cleanupSession(transferId);
@@ -428,6 +854,24 @@ export class P2pFileManager {
               session.androidSaveToken = undefined;
               this.failSession(session, 'Could not write file to device storage');
               return;
+            }
+            if (shouldKeepPreviewInRam && previewBytes + plainBytes.byteLength <= MAX_IN_APP_PREVIEW_BYTES) {
+              previewChunks.push(plainBytes);
+              previewBytes += plainBytes.byteLength;
+            }
+          } else if (session.electronSaveToken && electronBridge?.writeFileChunk) {
+            const wrote = await electronBridge.writeFileChunk(
+              session.electronSaveToken,
+              bytesToBase64(plainBytes)
+            );
+            if (!wrote) {
+              session.electronSaveToken = undefined;
+              this.failSession(session, 'Could not write file to download folder');
+              return;
+            }
+            if (shouldKeepPreviewInRam && previewBytes + plainBytes.byteLength <= MAX_IN_APP_PREVIEW_BYTES) {
+              previewChunks.push(plainBytes);
+              previewBytes += plainBytes.byteLength;
             }
           } else if (session.writableStream) {
             await session.writableStream.write(plainBytes);
@@ -790,6 +1234,13 @@ export class P2pFileManager {
         bridge?.abortSave(session.androidSaveToken);
       } catch {}
       session.androidSaveToken = undefined;
+    }
+    if (session.electronSaveToken) {
+      const eBridge = getElectronFileBridge();
+      try {
+        eBridge?.abortFileSave?.(session.electronSaveToken);
+      } catch {}
+      session.electronSaveToken = undefined;
     }
     if (session.writableStream) {
       try {

@@ -15,6 +15,9 @@ import {
   UserMinus,
   RotateCcw,
   Link2,
+  Globe,
+  Wifi,
+  Loader2,
 } from 'lucide-react';
 import { ConnectedDevice } from '../types';
 import { getShortKeyFingerprint } from '../utils/crypto';
@@ -49,6 +52,9 @@ interface LanDirectModalProps {
     targetRoom?: string
   ) => void;
   onReturnToLocalHost?: () => void;
+  cloudRelayUrl?: string;
+  onStartInternetHost?: (relayUrl: string) => void;
+  isConnected?: boolean;
 }
 
 export const LanDirectModal: React.FC<LanDirectModalProps> = ({
@@ -76,11 +82,29 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
   remotePcTarget = null,
   onJoinRemotePc,
   onReturnToLocalHost,
+  cloudRelayUrl = '',
+  onStartInternetHost,
+  isConnected = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<'host' | 'join'>(remotePcTarget ? 'join' : 'host');
+  const remoteIsHttps = Boolean(
+    remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host)
+  );
+  const initialTab: 'host' | 'internet' | 'join' = isElectron
+    ? remoteIsHttps
+      ? 'internet'
+      : remotePcTarget
+        ? 'join'
+        : 'host'
+    : remotePcTarget && !remoteIsHttps
+      ? 'join'
+      : 'host';
+
+  const [activeTab, setActiveTab] = useState<'host' | 'internet' | 'join'>(initialTab);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [copiedField, setCopiedField] = useState<'ip' | 'pin' | 'key' | 'room' | 'link' | null>(null);
   const [targetInput, setTargetInput] = useState('');
+  const [relayInput, setRelayInput] = useState(cloudRelayUrl);
+  const [editingRelay, setEditingRelay] = useState(false);
 
   // Join PC form state
   const [joinAddress, setJoinAddress] = useState('');
@@ -91,7 +115,20 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setActiveTab(remotePcTarget ? 'join' : 'host');
+      const nextIsHttps = Boolean(
+        remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host)
+      );
+      setActiveTab(
+        isElectron
+          ? nextIsHttps
+            ? 'internet'
+            : remotePcTarget
+              ? 'join'
+              : 'host'
+          : remotePcTarget && !nextIsHttps
+            ? 'join'
+            : 'host'
+      );
       if (remotePcTarget) {
         const hasScheme = /^(https?|wss?):\/\//i.test(remotePcTarget.host);
         setJoinAddress(
@@ -100,37 +137,57 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
       } else {
         setJoinAddress('');
       }
+      setRelayInput(cloudRelayUrl);
+      setEditingRelay(false);
       setJoinRoom('');
       setJoinPin('');
       setJoinKey('');
       setShowJoinKey(false);
     }
-  }, [isOpen, remotePcTarget]);
+  }, [isOpen, remotePcTarget, isElectron, cloudRelayUrl]);
 
-  const useHttps =
+  // Resolve active HTTPS origin whether running in a hosted browser OR in Windows .exe connected to an HTTPS room
+  let remoteHttpsOrigin = '';
+  let remoteHttpsHost = '';
+  if (remoteIsHttps && remotePcTarget) {
+    try {
+      const parsed = new URL(remotePcTarget.host.replace(/^wss:\/\//i, 'https://'));
+      remoteHttpsOrigin = parsed.origin;
+      remoteHttpsHost = parsed.host;
+    } catch {
+      remoteHttpsOrigin = remotePcTarget.host.replace(/^wss:\/\//i, 'https://').replace(/\/+$/, '');
+      remoteHttpsHost = remoteHttpsOrigin.replace(/^https?:\/\//i, '');
+    }
+  }
+
+  const browserIsHttps =
     !isElectron && typeof window !== 'undefined' && window.location.protocol === 'https:';
+  const useHttps =
+    activeTab === 'internet'
+      ? Boolean(remoteHttpsOrigin)
+      : remoteIsHttps
+        ? !isElectron
+        : browserIsHttps;
 
   const hostToUse =
     lanIp && lanIp !== '127.0.0.1' && lanIp !== 'localhost'
       ? lanIp.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
       : typeof window !== 'undefined' && window.location.hostname !== 'localhost'
-      ? window.location.hostname
-      : '127.0.0.1';
+        ? window.location.hostname
+        : '127.0.0.1';
   const portToUse = useHttps
-    ? typeof window !== 'undefined' && window.location.port
+    ? typeof window !== 'undefined' && browserIsHttps && window.location.port
       ? parseInt(window.location.port, 10)
       : 443
     : lanPort || 8432;
 
-  const displayAddress =
-    useHttps && typeof window !== 'undefined'
-      ? window.location.host
-      : `${hostToUse}:${portToUse}`;
+  const displayAddress = useHttps
+    ? remoteHttpsHost || (typeof window !== 'undefined' ? window.location.host : hostToUse)
+    : `${hostToUse}:${portToUse}`;
 
-  const qrOrigin =
-    useHttps && typeof window !== 'undefined'
-      ? window.location.origin
-      : `http://${hostToUse}:${portToUse}`;
+  const qrOrigin = useHttps
+    ? remoteHttpsOrigin || (typeof window !== 'undefined' ? window.location.origin : `https://${hostToUse}`)
+    : `http://${hostToUse}:${portToUse}`;
 
   const keyFragment =
     e2eeEnabled && e2eeKey.trim() ? `#k=${encodeURIComponent(e2eeKey.trim())}` : '';
@@ -141,10 +198,14 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
         hostToUse
       )}&port=${portToUse}&pin=${encodeURIComponent(pin)}${keyFragment}`;
 
+  const showingActiveQr =
+    (activeTab === 'host' && (!isElectron || !remotePcTarget)) ||
+    (activeTab === 'internet' && remoteIsHttps);
+
   useEffect(() => {
-    if (isOpen && activeTab === 'host' && qrAddress) {
+    if (isOpen && showingActiveQr && qrAddress) {
       QRCode.toDataURL(qrAddress, {
-        width: 192,
+        width: 240,
         margin: 1,
         errorCorrectionLevel: 'M',
         color: {
@@ -155,7 +216,7 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
         .then((url) => setQrDataUrl(url))
         .catch(() => setQrDataUrl(''));
     }
-  }, [isOpen, activeTab, qrAddress]);
+  }, [isOpen, showingActiveQr, qrAddress]);
 
   if (!isOpen) return null;
 
@@ -215,8 +276,51 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
         className="w-full max-w-[260px] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Minimalist SwiftUI Segmented Switch: Host | Join PC */}
-        {onJoinRemotePc && (
+        {/* Minimalist SwiftUI Segmented Switch: Wi-Fi | Internet | Join (Desktop) or Host | Join PC (Web) */}
+        {isElectron && onStartInternetHost && onJoinRemotePc ? (
+          <div className="grid grid-cols-3 p-0.5 bg-white/[0.07] rounded-xl gap-0.5">
+            <button
+              type="button"
+              onClick={() => setActiveTab('host')}
+              className={`py-1 rounded-[10px] text-[10px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                activeTab === 'host'
+                  ? 'bg-white/15 text-white shadow-sm'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <Wifi className="w-2.5 h-2.5" />
+              <span>Wi-Fi</span>
+              {!remotePcTarget && <span className="w-1 h-1 rounded-full bg-emerald-400" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('internet')}
+              className={`py-1 rounded-[10px] text-[10px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                activeTab === 'internet'
+                  ? 'bg-white/15 text-white shadow-sm'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <Globe className="w-2.5 h-2.5" />
+              <span>Internet</span>
+              {remoteIsHttps && <span className="w-1 h-1 rounded-full bg-sky-400" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('join')}
+              className={`py-1 rounded-[10px] text-[10px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                activeTab === 'join'
+                  ? 'bg-white/15 text-white shadow-sm'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <span>Join</span>
+              {remotePcTarget && !remoteIsHttps && (
+                <span className="w-1 h-1 rounded-full bg-emerald-400" />
+              )}
+            </button>
+          </div>
+        ) : onJoinRemotePc ? (
           <div className="grid grid-cols-2 p-0.5 bg-white/[0.07] rounded-xl">
             <button
               type="button"
@@ -242,13 +346,17 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
               {remotePcTarget && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
             </button>
           </div>
-        )}
+        ) : null}
 
         {/* Minimalist Center Title */}
         <div className="flex items-center justify-center gap-1.5">
           <span
             className={`w-2 h-2 rounded-full ${
-              connectedClients > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
+              connectedClients > 0
+                ? 'bg-emerald-400 animate-pulse'
+                : useHttps && !isConnected
+                  ? 'bg-red-400 animate-pulse'
+                  : 'bg-amber-400'
             }`}
           />
           <span className="text-xs font-semibold text-neutral-200 tracking-tight">
@@ -256,9 +364,19 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
               ? remotePcTarget
                 ? 'Joined Remote PC'
                 : 'Pair With PC'
-              : connectedClients > 0
-              ? `${connectedClients} Synced`
-              : 'Wi-Fi Sync'}
+              : activeTab === 'internet'
+                ? remoteIsHttps
+                  ? connectedClients > 0
+                    ? `Internet · ${connectedClients} Synced`
+                    : isConnected
+                      ? 'Internet Room Ready'
+                      : 'Connecting Relay...'
+                  : 'Internet Sync'
+                : connectedClients > 0
+                  ? `${connectedClients} Synced`
+                  : useHttps
+                    ? 'Internet Sync'
+                    : 'Local Wi-Fi Sync'}
           </span>
           {e2eeEnabled && (
             <span title="End-to-End Encrypted (AES-256-GCM)" className="text-emerald-400">
@@ -267,19 +385,121 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
           )}
         </div>
 
-        {activeTab === 'host' ? (
-          <>
-            {/* Compact QR Square */}
-            <div className="flex items-center justify-center p-2 bg-white rounded-xl mx-auto w-32 h-32">
-              {qrDataUrl ? (
-                <img src={qrDataUrl} alt="Pairing QR code" className="w-full h-full object-contain" />
+        {activeTab === 'internet' && isElectron && !remoteIsHttps ? (
+          /* One-click Internet Host launcher directly inside Windows .exe */
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (onStartInternetHost && relayInput.trim()) {
+                onStartInternetHost(relayInput.trim());
+              }
+            }}
+            className="space-y-2.5 pt-1"
+          >
+            <div className="rounded-xl bg-white/[0.05] p-3 text-center space-y-1.5">
+              <Globe className="w-6 h-6 text-sky-300 mx-auto" />
+              <p className="text-[11px] font-medium text-neutral-100 leading-snug">
+                Sync over any network
+              </p>
+              <p className="text-[10px] text-neutral-400 leading-snug">
+                Start a private, PIN-locked, end-to-end encrypted room so your phone can scan this QR over mobile data or another Wi-Fi.
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
+                <span>Relay server</span>
+                <button
+                  type="button"
+                  onClick={() => setEditingRelay((v) => !v)}
+                  className="hover:text-neutral-200 cursor-pointer"
+                >
+                  {editingRelay ? 'Hide' : 'Change'}
+                </button>
+              </div>
+              {editingRelay ? (
+                <input
+                  type="url"
+                  value={relayInput}
+                  onChange={(e) => setRelayInput(e.target.value)}
+                  placeholder="https://your-notejotter-url"
+                  required
+                  spellCheck={false}
+                  className="w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[10px] text-white outline-none placeholder:text-neutral-500"
+                />
               ) : (
-                <div className="text-neutral-400 text-[10px]">...</div>
+                <div className="px-2.5 py-1.5 bg-white/[0.05] rounded-xl font-mono text-[10px] text-neutral-300 truncate">
+                  {relayInput.replace(/^https?:\/\//i, '') || 'Not set — click Change'}
+                </div>
               )}
             </div>
 
-            {/* Unique Room ID Row (shown for hosted web sessions or custom rooms) */}
-            {(isHostedWeb || sessionId !== 'DEFAULT') && (
+            <button
+              type="submit"
+              disabled={!relayInput.trim()}
+              className="w-full py-2 rounded-xl bg-emerald-600/85 hover:bg-emerald-600 disabled:opacity-40 active:scale-[0.98] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>Start Internet Room</span>
+            </button>
+          </form>
+        ) : activeTab === 'host' && isElectron && remotePcTarget ? (
+          /* Prevent showing a stale local LAN QR while Windows .exe is currently attached to a remote/internet room */
+          <div className="space-y-2.5 pt-1">
+            <div className="rounded-xl bg-white/[0.05] p-3 text-center space-y-1.5">
+              <Wifi className="w-6 h-6 text-amber-300 mx-auto" />
+              <p className="text-[11px] font-medium text-neutral-100">
+                Currently in {remoteIsHttps ? 'Internet' : 'Remote'} mode
+              </p>
+              <p className="text-[10px] text-neutral-400 leading-snug">
+                {remoteIsHttps
+                  ? 'Use the Internet tab to scan the active QR code over mobile data, or switch back to offline local Wi-Fi hosting below.'
+                  : 'Switch back to host your own offline local Wi-Fi room.'}
+              </p>
+            </div>
+            {remoteIsHttps && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('internet')}
+                className="w-full py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+              >
+                <Globe className="w-3.5 h-3.5 text-sky-300" />
+                <span>Show Active Internet QR</span>
+              </button>
+            )}
+            {onReturnToLocalHost && (
+              <button
+                type="button"
+                onClick={() => {
+                  onReturnToLocalHost();
+                  setActiveTab('host');
+                }}
+                className="w-full py-1.5 rounded-xl bg-white/[0.08] hover:bg-white/15 text-[11px] font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Switch to Local Wi-Fi Host</span>
+              </button>
+            )}
+          </div>
+        ) : activeTab === 'host' || activeTab === 'internet' ? (
+          <>
+            {/* Compact QR Square (240px source for crisp scanning of E2EE invite links) */}
+            <div className="relative flex items-center justify-center p-2 bg-white rounded-xl mx-auto w-36 h-36">
+              {qrDataUrl ? (
+                <img src={qrDataUrl} alt="Pairing QR code" className="w-full h-full object-contain" />
+              ) : (
+                <Loader2 className="w-4 h-4 animate-spin text-neutral-400" />
+              )}
+            </div>
+
+            {useHttps && (
+              <p className="text-[10px] text-center text-sky-300/90 leading-tight">
+                Works over mobile data &amp; different Wi-Fi networks
+              </p>
+            )}
+
+            {/* Unique Room ID Row (shown for hosted web sessions, Electron Internet mode, or custom rooms) */}
+            {(isHostedWeb || useHttps || sessionId !== 'DEFAULT') && (
               <div className="flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl">
                 <span className="text-[11px] text-neutral-400 font-medium">Room</span>
                 <div className="flex items-center gap-2 min-w-0">

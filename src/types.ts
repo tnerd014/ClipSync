@@ -64,3 +64,44 @@ export interface FileTransferProgress {
   error?: string;
 }
 
+export type ConnectionPhase =
+  | 'idle'
+  | 'needs-pairing'
+  | 'connecting'
+  | 'waiting-for-peer'
+  | 'connected'
+  | 'auth-error'
+  | 'blocked-cleartext'
+  | 'error';
+
+export interface ConnectionFeedback {
+  phase: ConnectionPhase;
+  label: string;
+  detail?: string;
+  targetHost?: string;
+  room?: string;
+  isSecure?: boolean;
+  peerCount?: number;
+  updatedAt: number;
+}
+
+export interface SavedFileRecord {
+  fileId: string;
+  name: string;
+  mime: string;
+  size: number;
+  savedAt: number;
+  locationLabel: string;
+  androidUri?: string;
+  electronSavedId?: string;
+  objectUrl?: string;
+}
+
+export interface SaveLocationInfo {
+  mode: 'default' | 'subfolder' | 'custom' | 'browser';
+  label: string;
+  fullPath?: string;
+  isCustom: boolean;
+  canChange: boolean;
+  presets?: Array<{ id: 'downloads' | 'downloads_notejotter'; label: string }>;
+}
