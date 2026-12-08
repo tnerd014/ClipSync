@@ -1,10 +1,11 @@
 // Electron Main Process for Windows Sticky Notes (Serverless LAN Sync)
 // Zero cloud servers, zero cloud databases
-const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell } = require('electron');
 const path = require('path');
 const os = require('os');
 const http = require('http');
 const fs = require('fs');
+const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 
 let mainWindow = null;
@@ -13,12 +14,85 @@ let embeddedServer = null;
 let wss = null;
 let currentLanPort = 8432;
 
+const MAX_PIN_ATTEMPTS = 5;
+const PIN_LOCKOUT_MS = 2 * 60 * 1000; // 2 minutes
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+
 // In-memory sessions store
 const sessions = new Map();
 const clients = new Map(); // ws -> clientMeta
+const pinRateLimits = new Map(); // ip -> { failedCount, lockedUntil, lastAttempt }
 
 function generatePin() {
-  return String(Math.floor(1000 + Math.random() * 9000));
+  return String(crypto.randomInt(1000, 10000));
+}
+
+function timingSafePinEqual(provided, expected) {
+  const a = Buffer.from(String(provided || '').trim(), 'utf8');
+  const b = Buffer.from(String(expected || '').trim(), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const entry = pinRateLimits.get(ip);
+  if (!entry) return { allowed: true, retryAfterSec: 0 };
+  if (entry.lockedUntil > now) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+  }
+  if (now - entry.lastAttempt > RATE_LIMIT_WINDOW_MS) {
+    pinRateLimits.delete(ip);
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordFailedPin(ip) {
+  const now = Date.now();
+  const prev = pinRateLimits.get(ip);
+  const failedCount = prev && now - prev.lastAttempt <= RATE_LIMIT_WINDOW_MS ? prev.failedCount + 1 : 1;
+  if (failedCount >= MAX_PIN_ATTEMPTS) {
+    pinRateLimits.set(ip, { failedCount: 0, lockedUntil: now + PIN_LOCKOUT_MS, lastAttempt: now });
+    return { locked: true, remaining: 0, retryAfterSec: Math.ceil(PIN_LOCKOUT_MS / 1000) };
+  }
+  pinRateLimits.set(ip, { failedCount, lockedUntil: 0, lastAttempt: now });
+  return { locked: false, remaining: MAX_PIN_ATTEMPTS - failedCount, retryAfterSec: 0 };
+}
+
+function clearFailedPin(ip) {
+  pinRateLimits.delete(ip);
+}
+
+function kickDeviceById(targetDeviceId) {
+  if (!targetDeviceId) return false;
+  let removed = false;
+  for (const [clientWs, meta] of clients.entries()) {
+    if (!meta.isHost && meta.deviceId === targetDeviceId) {
+      try {
+        clientWs.send(JSON.stringify({
+          type: 'auth:error',
+          kicked: true,
+          requiresPin: true,
+          message: 'Disconnected by host',
+        }));
+        clientWs.close(4003, 'Disconnected by host');
+      } catch {}
+      clients.delete(clientWs);
+      removed = true;
+    }
+  }
+  if (removed) {
+    const remoteClients = getSessionClients('DEFAULT');
+    broadcastToSession('DEFAULT', {
+      type: 'presence',
+      clients: remoteClients,
+      event: 'kicked',
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('lan:client-count', remoteClients.length);
+    }
+  }
+  return removed;
 }
 
 function getOrCreateSession(sessionId) {
@@ -154,27 +228,28 @@ function startEmbeddedLanServer() {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
 
-    // API: Health / LAN Info
+    // API: Health / LAN Info (never exposes session PIN to unauthenticated callers)
     if (pathname === '/api/lan-info' || pathname === '/api/health') {
-      const defaultSession = getOrCreateSession('DEFAULT');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'online',
-        ip: getLocalIpAddress(),
+        e2ee: true,
         port: currentLanPort,
-        pin: defaultSession.pin,
         device: 'Windows Desktop (ClipSync)',
         clients: getSessionClients('DEFAULT').length,
       }));
       return;
     }
 
-    // Static Web App Serving over LAN
-    const distDir = path.join(__dirname, 'dist');
-    let filePath = path.join(distDir, pathname === '/' ? 'index.html' : pathname);
+    // Static Web App Serving over LAN (with strict path boundary check)
+    const distDir = path.resolve(__dirname, 'dist');
+    const relativeReqPath = (pathname === '/' ? 'index.html' : pathname).replace(/^[/\\]+/, '');
+    let filePath = path.resolve(distDir, relativeReqPath);
 
-    if (!filePath.startsWith(distDir)) {
-      filePath = path.join(distDir, 'index.html');
+    if (filePath !== distDir && !filePath.startsWith(distDir + path.sep)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden');
+      return;
     }
 
     fs.stat(filePath, (err, stats) => {
@@ -207,15 +282,17 @@ function startEmbeddedLanServer() {
     });
   });
 
-  wss = new WebSocketServer({ server });
+  wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
   wss.on('connection', (ws, req) => {
     let currentSessionId = 'DEFAULT';
-    const isLoopback = req?.socket?.remoteAddress === '127.0.0.1' || req?.socket?.remoteAddress === '::1' || req?.socket?.remoteAddress === '::ffff:127.0.0.1';
+    const remoteIp = req?.socket?.remoteAddress || 'unknown';
+    const isLoopback = !req?.headers?.['x-forwarded-for'] && (remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1');
 
     ws.on('message', (message) => {
       try {
         const msg = JSON.parse(message.toString());
+        if (!msg || typeof msg.type !== 'string') return;
 
         // Heartbeat Ping / Pong
         if (msg.type === 'ping') {
@@ -232,26 +309,47 @@ function startEmbeddedLanServer() {
           const session = getOrCreateSession(currentSessionId);
           const isDesktopLocal = Boolean(isLoopback && (msg.deviceType === 'desktop' || msg.isDesktop));
 
-          // PIN Security Verification for remote devices:
+          // PIN Security Verification + Brute-Force Lockout for remote devices:
           if (!isDesktopLocal && session.pin) {
-            const clientPin = (msg.pin || '').trim();
-            if (clientPin !== session.pin) {
+            const limit = checkRateLimit(remoteIp);
+            if (!limit.allowed) {
               ws.send(JSON.stringify({
                 type: 'auth:error',
                 sessionId: currentSessionId,
                 requiresPin: true,
-                message: 'Incorrect PIN',
+                locked: true,
+                retryAfterSec: limit.retryAfterSec,
+                message: `Too many tries. Wait ${limit.retryAfterSec}s`,
               }));
               return;
             }
+
+            const clientPin = typeof msg.pin === 'string' ? msg.pin : '';
+            if (!timingSafePinEqual(clientPin, session.pin)) {
+              const fail = recordFailedPin(remoteIp);
+              ws.send(JSON.stringify({
+                type: 'auth:error',
+                sessionId: currentSessionId,
+                requiresPin: true,
+                locked: fail.locked,
+                retryAfterSec: fail.retryAfterSec,
+                message: fail.locked
+                  ? `Locked for ${fail.retryAfterSec}s`
+                  : `Incorrect PIN (${fail.remaining} left)`,
+              }));
+              return;
+            }
+            clearFailedPin(remoteIp);
           }
 
           clients.set(ws, {
             ws,
             sessionId: currentSessionId,
-            deviceId: msg.deviceId || 'dev-' + Math.random().toString(36).substring(2, 7),
-            deviceName: msg.deviceName || 'Phone',
-            deviceType: msg.deviceType || 'mobile',
+            deviceId: typeof msg.deviceId === 'string' && msg.deviceId.trim()
+              ? msg.deviceId.trim().slice(0, 64)
+              : 'dev-' + crypto.randomBytes(4).toString('hex'),
+            deviceName: typeof msg.deviceName === 'string' ? msg.deviceName.slice(0, 64) : 'Phone',
+            deviceType: msg.deviceType === 'desktop' || msg.deviceType === 'tablet' ? msg.deviceType : 'mobile',
             isHost: isDesktopLocal,
           });
 
@@ -383,9 +481,25 @@ function startEmbeddedLanServer() {
               clientsCount: remoteClients.length,
             });
           }
-        } else if (msg.type === 'pin:update') {
+          return;
+        }
+
+        // Reject all messages from unauthenticated sockets
+        const senderMeta = clients.get(ws);
+        if (!senderMeta) {
+          ws.send(JSON.stringify({
+            type: 'auth:error',
+            sessionId: currentSessionId,
+            requiresPin: true,
+            message: 'Authentication required',
+          }));
+          return;
+        }
+
+        if (msg.type === 'pin:update') {
+          if (!senderMeta.isHost) return;
           const session = getOrCreateSession(currentSessionId);
-          if (msg.pin && msg.pin.trim()) {
+          if (typeof msg.pin === 'string' && /^\d{4}$/.test(msg.pin.trim())) {
             session.pin = msg.pin.trim();
             broadcastToSession(currentSessionId, {
               type: 'pin:updated',
@@ -394,6 +508,11 @@ function startEmbeddedLanServer() {
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.webContents.send('lan:pin-updated', session.pin);
             }
+          }
+        } else if (msg.type === 'device:kick') {
+          if (!senderMeta.isHost) return;
+          if (typeof msg.targetDeviceId === 'string') {
+            kickDeviceById(msg.targetDeviceId);
           }
         } else if (msg.type === 'text:update') {
           const session = getOrCreateSession(currentSessionId);
@@ -502,7 +621,8 @@ function startEmbeddedLanServer() {
     });
 
     ws.on('close', () => {
-      clients.delete(ws);
+      const wasAuthenticated = clients.delete(ws);
+      if (!wasAuthenticated) return;
       const remoteClients = getSessionClients(currentSessionId);
       broadcastToSession(currentSessionId, {
         type: 'presence',
@@ -738,13 +858,13 @@ function createWindow(options = {}) {
         allIps: all.map(c => ({ name: c.name, ip: c.ip })),
         port: currentLanPort,
         pin: defaultSession.pin,
-        clients: clients.size,
+        clients: getSessionClients('DEFAULT').length,
       };
     });
 
     ipcMain.handle('lan:set-pin', (e, newPin) => {
       const session = getOrCreateSession('DEFAULT');
-      if (newPin && newPin.trim()) {
+      if (typeof newPin === 'string' && /^\d{4}$/.test(newPin.trim())) {
         session.pin = newPin.trim();
         broadcastToSession('DEFAULT', { type: 'pin:updated', pin: session.pin });
         return session.pin;
@@ -757,6 +877,33 @@ function createWindow(options = {}) {
       session.pin = generatePin();
       broadcastToSession('DEFAULT', { type: 'pin:updated', pin: session.pin });
       return session.pin;
+    });
+
+    ipcMain.handle('lan:kick-device', (e, targetDeviceId) => {
+      return kickDeviceById(String(targetDeviceId || ''));
+    });
+
+    ipcMain.handle('app:get-version', () => {
+      return app.getVersion();
+    });
+
+    ipcMain.handle('app:open-external', async (e, rawUrl) => {
+      try {
+        const parsed = new URL(String(rawUrl || ''));
+        const allowedHosts = new Set([
+          'github.com',
+          'objects.githubusercontent.com',
+          'release-assets.githubusercontent.com',
+          'github-releases.githubusercontent.com',
+        ]);
+        if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname.toLowerCase())) {
+          return { ok: false, reason: 'Blocked untrusted URL' };
+        }
+        await shell.openExternal(parsed.toString());
+        return { ok: true };
+      } catch {
+        return { ok: false, reason: 'Invalid URL' };
+      }
     });
 
     // Broadcast to all connected Android devices
@@ -789,9 +936,9 @@ function createTray() {
       },
       { label: `LAN Host: ${getLocalIpAddress()}:${currentLanPort}`, enabled: false },
       { type: 'separator' },
-      { label: 'Quit ClipSync', click: () => app.quit() },
+      { label: 'Quit NoteJotter', click: () => app.quit() },
     ]);
-    tray.setToolTip('ClipSync - Local Clipboard Sync');
+    tray.setToolTip('NoteJotter - Live Note Sync');
     tray.setContextMenu(contextMenu);
     tray.on('click', () => {
       if (mainWindow) {

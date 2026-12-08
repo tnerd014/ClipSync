@@ -1,9 +1,8 @@
 {
-	"appId": "com.clipsync.app",
-	"appName": "ClipSync",
+	"appId": "com.notejotter.sync",
+	"appName": "NoteJotter",
 	"webDir": "dist",
 	"server": {
-		"androidScheme": "http",
-		"cleartext": true
+		"androidScheme": "https"
 	}
 }

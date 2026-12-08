@@ -11568,6 +11568,193 @@ function triggerHaptic() {
 		]);
 	} catch {}
 }
+// src/utils/crypto.ts
+var PREFIX_RAW = "e2ee:v1:";
+var PREFIX_PBKDF2 = "e2ee:v2:";
+var PBKDF2_ITERATIONS = 1e5;
+function isWebCryptoAvailable() {
+	return typeof window !== "undefined" && typeof window.crypto !== "undefined" && typeof window.crypto.subtle !== "undefined";
+}
+function bytesToBase64Url(bytes) {
+	let binary = "";
+	for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+function base64UrlToBytes(input) {
+	try {
+		const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+		const padLength = (4 - normalized.length % 4) % 4;
+		const padded = normalized + "=".repeat(padLength);
+		const binary = atob(padded);
+		const bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+		return bytes;
+	} catch {
+		return null;
+	}
+}
+function isRaw256BitKey(secret) {
+	const trimmed = secret.trim();
+	if (trimmed.length < 42 || trimmed.length > 44) return null;
+	const decoded = base64UrlToBytes(trimmed);
+	if (!decoded || decoded.length !== 32) return null;
+	return decoded;
+}
+function generateE2eeKey() {
+	const bytes = /* @__PURE__ */ new Uint8Array(32);
+	if (typeof window !== "undefined" && window.crypto?.getRandomValues) window.crypto.getRandomValues(bytes);
+	else throw new Error("Secure random generator unavailable");
+	return bytesToBase64Url(bytes);
+}
+function isEncryptedPayload(value) {
+	return typeof value === "string" && (value.startsWith(PREFIX_RAW) || value.startsWith(PREFIX_PBKDF2));
+}
+function getShortKeyFingerprint(secret) {
+	const clean = secret.trim();
+	if (clean.length <= 10) return clean;
+	return `${clean.slice(0, 5)}…${clean.slice(-4)}`;
+}
+async function deriveKeyFromPassphrase(passphrase, salt) {
+	const encoder = new TextEncoder();
+	const keyMaterial = await window.crypto.subtle.importKey("raw", encoder.encode(passphrase), "PBKDF2", false, ["deriveKey"]);
+	return window.crypto.subtle.deriveKey({
+		name: "PBKDF2",
+		salt,
+		iterations: PBKDF2_ITERATIONS,
+		hash: "SHA-256"
+	}, keyMaterial, {
+		name: "AES-GCM",
+		length: 256
+	}, false, ["encrypt", "decrypt"]);
+}
+async function importRawAesKey(rawBytes) {
+	return window.crypto.subtle.importKey("raw", rawBytes, {
+		name: "AES-GCM",
+		length: 256
+	}, false, ["encrypt", "decrypt"]);
+}
+async function encryptText(plaintext, secret) {
+	if (!plaintext) return "";
+	const cleanSecret = secret.trim();
+	if (!cleanSecret || !isWebCryptoAvailable()) return plaintext;
+	const data = new TextEncoder().encode(plaintext);
+	const iv = /* @__PURE__ */ new Uint8Array(12);
+	window.crypto.getRandomValues(iv);
+	const rawBytes = isRaw256BitKey(cleanSecret);
+	if (rawBytes) {
+		const cryptoKey = await importRawAesKey(rawBytes);
+		const encrypted = await window.crypto.subtle.encrypt({
+			name: "AES-GCM",
+			iv
+		}, cryptoKey, data);
+		return `${PREFIX_RAW}${bytesToBase64Url(iv)}:${bytesToBase64Url(new Uint8Array(encrypted))}`;
+	}
+	const salt = /* @__PURE__ */ new Uint8Array(16);
+	window.crypto.getRandomValues(salt);
+	const derivedKey = await deriveKeyFromPassphrase(cleanSecret, salt);
+	const encrypted = await window.crypto.subtle.encrypt({
+		name: "AES-GCM",
+		iv
+	}, derivedKey, data);
+	return `${PREFIX_PBKDF2}${bytesToBase64Url(salt)}:${bytesToBase64Url(iv)}:${bytesToBase64Url(new Uint8Array(encrypted))}`;
+}
+async function decryptText(payload, secret) {
+	if (!isEncryptedPayload(payload)) return {
+		ok: true,
+		text: payload,
+		wasEncrypted: false
+	};
+	const cleanSecret = secret.trim();
+	if (!cleanSecret || !isWebCryptoAvailable()) return {
+		ok: false,
+		text: "",
+		wasEncrypted: true
+	};
+	try {
+		const decoder = new TextDecoder();
+		if (payload.startsWith(PREFIX_RAW)) {
+			const parts = payload.slice(8).split(":");
+			if (parts.length !== 2) return {
+				ok: false,
+				text: "",
+				wasEncrypted: true
+			};
+			const iv = base64UrlToBytes(parts[0]);
+			const ct = base64UrlToBytes(parts[1]);
+			const rawBytes = isRaw256BitKey(cleanSecret);
+			if (!iv || !ct || iv.length !== 12 || !rawBytes) return {
+				ok: false,
+				text: "",
+				wasEncrypted: true
+			};
+			const cryptoKey = await importRawAesKey(rawBytes);
+			const decrypted = await window.crypto.subtle.decrypt({
+				name: "AES-GCM",
+				iv
+			}, cryptoKey, ct);
+			return {
+				ok: true,
+				text: decoder.decode(decrypted),
+				wasEncrypted: true
+			};
+		}
+		if (payload.startsWith(PREFIX_PBKDF2)) {
+			const parts = payload.slice(8).split(":");
+			if (parts.length !== 3) return {
+				ok: false,
+				text: "",
+				wasEncrypted: true
+			};
+			const salt = base64UrlToBytes(parts[0]);
+			const iv = base64UrlToBytes(parts[1]);
+			const ct = base64UrlToBytes(parts[2]);
+			if (!salt || !iv || !ct || iv.length !== 12) return {
+				ok: false,
+				text: "",
+				wasEncrypted: true
+			};
+			const derivedKey = await deriveKeyFromPassphrase(cleanSecret, salt);
+			const decrypted = await window.crypto.subtle.decrypt({
+				name: "AES-GCM",
+				iv
+			}, derivedKey, ct);
+			return {
+				ok: true,
+				text: decoder.decode(decrypted),
+				wasEncrypted: true
+			};
+		}
+		return {
+			ok: false,
+			text: "",
+			wasEncrypted: true
+		};
+	} catch {
+		return {
+			ok: false,
+			text: "",
+			wasEncrypted: true
+		};
+	}
+}
+function extractKeyFromUrl(urlStr) {
+	try {
+		const parsed = new URL(urlStr);
+		if (parsed.hash && parsed.hash.length > 1) {
+			const hashKey = new URLSearchParams(parsed.hash.slice(1)).get("k");
+			if (hashKey && hashKey.trim()) return hashKey.trim();
+		}
+		const queryKey = parsed.searchParams.get("k");
+		if (queryKey && queryKey.trim()) return queryKey.trim();
+		return null;
+	} catch {
+		return null;
+	}
+}
+function extractKeyFromCurrentWindow() {
+	if (typeof window === "undefined") return null;
+	return extractKeyFromUrl(window.location.href);
+}
 // node_modules/lucide-react/dist/esm/shared/src/utils.js
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -11640,6 +11827,26 @@ var createLucideIcon = (iconName, iconNode) => {
 	Component.displayName = toPascalCase(iconName);
 	return Component;
 };
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var ArrowDownToLine = createLucideIcon("arrow-down-to-line", [
+	["path", {
+		d: "M12 17V3",
+		key: "1cwfxf"
+	}],
+	["path", {
+		d: "m6 11 6 6 6-6",
+		key: "12ii2o"
+	}],
+	["path", {
+		d: "M19 21H5",
+		key: "150jfl"
+	}]
+]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -11810,6 +12017,45 @@ var ExternalLink = createLucideIcon("external-link", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var EyeOff = createLucideIcon("eye-off", [
+	["path", {
+		d: "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49",
+		key: "ct8e1f"
+	}],
+	["path", {
+		d: "M14.084 14.158a3 3 0 0 1-4.242-4.242",
+		key: "151rxh"
+	}],
+	["path", {
+		d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143",
+		key: "13bj9a"
+	}],
+	["path", {
+		d: "m2 2 20 20",
+		key: "1ooewy"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Eye = createLucideIcon("eye", [["path", {
+	d: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0",
+	key: "1nclc0"
+}], ["circle", {
+	cx: "12",
+	cy: "12",
+	r: "3",
+	key: "1v7zrd"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var LayoutTemplate = createLucideIcon("layout-template", [
 	["rect", {
 		width: "18",
@@ -11836,6 +12082,47 @@ var LayoutTemplate = createLucideIcon("layout-template", [
 		key: "q5h2i8"
 	}]
 ]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Link2 = createLucideIcon("link-2", [
+	["path", {
+		d: "M9 17H7A5 5 0 0 1 7 7h2",
+		key: "8i5ue5"
+	}],
+	["path", {
+		d: "M15 7h2a5 5 0 1 1 0 10h-2",
+		key: "1b9ql8"
+	}],
+	["line", {
+		x1: "8",
+		x2: "16",
+		y1: "12",
+		y2: "12",
+		key: "1jonct"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var LockOpen = createLucideIcon("lock-open", [["rect", {
+	width: "18",
+	height: "11",
+	x: "3",
+	y: "11",
+	rx: "2",
+	ry: "2",
+	key: "1w4ew1"
+}], ["path", {
+	d: "M7 11V7a5 5 0 0 1 9.9-1",
+	key: "1mm8w8"
+}]]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -11881,6 +12168,36 @@ var Minus = createLucideIcon("minus", [["path", {
 	d: "M5 12h14",
 	key: "1ays0h"
 }]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Monitor = createLucideIcon("monitor", [
+	["rect", {
+		width: "20",
+		height: "14",
+		x: "2",
+		y: "3",
+		rx: "2",
+		key: "48i651"
+	}],
+	["line", {
+		x1: "8",
+		x2: "16",
+		y1: "21",
+		y2: "21",
+		key: "1svkeh"
+	}],
+	["line", {
+		x1: "12",
+		x2: "12",
+		y1: "17",
+		y2: "21",
+		key: "vw1qmm"
+	}]
+]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -12005,6 +12322,19 @@ var RefreshCw = createLucideIcon("refresh-cw", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var RotateCcw = createLucideIcon("rotate-ccw", [["path", {
+	d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8",
+	key: "1357e3"
+}], ["path", {
+	d: "M3 3v5h5",
+	key: "1xhq8a"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Search = createLucideIcon("search", [["path", {
 	d: "m21 21-4.34-4.34",
 	key: "14j7rj"
@@ -12033,6 +12363,24 @@ var ShieldCheck = createLucideIcon("shield-check", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Smartphone = createLucideIcon("smartphone", [["rect", {
+	width: "14",
+	height: "20",
+	x: "5",
+	y: "2",
+	rx: "2",
+	ry: "2",
+	key: "1yt0o3"
+}], ["path", {
+	d: "M12 18h.01",
+	key: "mhygvu"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Square = createLucideIcon("square", [["rect", {
 	width: "18",
 	height: "18",
@@ -12040,6 +12388,27 @@ var Square = createLucideIcon("square", [["rect", {
 	y: "3",
 	rx: "2",
 	key: "afitv7"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Tablet = createLucideIcon("tablet", [["rect", {
+	width: "16",
+	height: "20",
+	x: "4",
+	y: "2",
+	rx: "2",
+	ry: "2",
+	key: "76otgf"
+}], ["line", {
+	x1: "12",
+	x2: "12.01",
+	y1: "18",
+	y2: "18",
+	key: "1dp563"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -12095,6 +12464,31 @@ var TriangleAlert = createLucideIcon("triangle-alert", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var UserMinus = createLucideIcon("user-minus", [
+	["path", {
+		d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2",
+		key: "1yyitq"
+	}],
+	["circle", {
+		cx: "9",
+		cy: "7",
+		r: "4",
+		key: "nufk8"
+	}],
+	["line", {
+		x1: "22",
+		x2: "16",
+		y1: "11",
+		y2: "11",
+		key: "1shjgl"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Wifi = createLucideIcon("wifi", [
 	["path", {
 		d: "M12 20h.01",
@@ -12138,6 +12532,7 @@ var X = createLucideIcon("x", [["path", {
 */
 var require_react_jsx_runtime_production = /* @__PURE__ */ __commonJSMin(((exports) => {
 	var REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element");
+	var REACT_FRAGMENT_TYPE = Symbol.for("react.fragment");
 	function jsxProd(type, config, maybeKey) {
 		var key = null;
 		void 0 !== maybeKey && (key = "" + maybeKey);
@@ -12155,6 +12550,7 @@ var require_react_jsx_runtime_production = /* @__PURE__ */ __commonJSMin(((expor
 			props: maybeKey
 		};
 	}
+	exports.Fragment = REACT_FRAGMENT_TYPE;
 	exports.jsx = jsxProd;
 	exports.jsxs = jsxProd;
 }));
@@ -12267,9 +12663,11 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 		setIsClearNoteModalOpen(true);
 	};
 	const confirmClearNote = () => {
-		if (!note.content.trim()) return;
+		const trimmed = note.content.trim();
+		if (!trimmed) return;
 		triggerHaptic();
-		onSaveToHistory(note.content);
+		const matchingHistoryItem = historyIndex >= 0 && history[historyIndex] ? history[historyIndex] : history.find((h) => h.content.trim() === trimmed);
+		if (matchingHistoryItem) onDeleteClip(matchingHistoryItem.id);
 		setHistoryIndex(-1);
 		onTextChange("");
 		setIsClearNoteModalOpen(false);
@@ -12550,10 +12948,10 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 						className: "text-center space-y-1",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-xs font-semibold text-[#faf3e0]/95 tracking-tight",
-							children: "Clear Note?"
+							children: "Delete Note?"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-[11px] text-[#faf3e0]/70 leading-snug",
-							children: "Are you sure you want to clear? Your note will be saved to History."
+							children: "Are you sure you want to delete this note?"
 						})]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "grid grid-cols-2 gap-2 pt-0.5",
@@ -12669,7 +13067,11 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 		setIsClearNoteModalOpen(true);
 	};
 	const confirmClearNote = () => {
-		if (note.content.trim()) onSaveToHistory(note.content);
+		const trimmed = note.content.trim();
+		if (trimmed) {
+			const matchingHistoryItem = historyIndex >= 0 && history[historyIndex] ? history[historyIndex] : history.find((h) => h.content.trim() === trimmed);
+			if (matchingHistoryItem) onDeleteClip(matchingHistoryItem.id);
+		}
 		setHistoryIndex(-1);
 		onTextChange("");
 		setIsClearNoteModalOpen(false);
@@ -13003,10 +13405,10 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 						className: "text-center space-y-1",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-xs font-semibold text-[#faf3e0]/95 tracking-tight",
-							children: "Clear Note?"
+							children: "Delete Note?"
 						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 							className: "text-[11px] text-[#faf3e0]/70 leading-snug",
-							children: "Are you sure you want to clear? Your note will be saved to History."
+							children: "Are you sure you want to delete this note?"
 						})]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "grid grid-cols-2 gap-2 pt-0.5",
@@ -15408,119 +15810,412 @@ var import_browser = /* @__PURE__ */ __toESM((/* @__PURE__ */ __commonJSMin(((ex
 		return SvgRenderer.render(data, opts);
 	});
 })))(), 1);
-var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId = "DEFAULT", allIps, onSelectIp, onUpdateLanTarget, onRegeneratePin, onOpenTroubleshoot, connectedClients }) => {
+var LanDirectModal = ({ isOpen, onClose, lanIp, lanPort, pin = "4819", sessionId = "DEFAULT", allIps, onSelectIp, onUpdateLanTarget, onRegeneratePin, onRegenerateRoom, isHostedWeb = false, onOpenTroubleshoot, isElectron, connectedClients, connectedDeviceList = [], onKickDevice, e2eeEnabled = false, e2eeKey = "", onToggleE2ee, onRegenerateE2eeKey, remotePcTarget = null, onJoinRemotePc, onReturnToLocalHost }) => {
+	const [activeTab, setActiveTab] = (0, import_react.useState)(remotePcTarget ? "join" : "host");
 	const [qrDataUrl, setQrDataUrl] = (0, import_react.useState)("");
-	const [copied, setCopied] = (0, import_react.useState)(false);
+	const [copiedField, setCopiedField] = (0, import_react.useState)(null);
 	const [targetInput, setTargetInput] = (0, import_react.useState)("");
-	const hostToUse = lanIp && lanIp !== "127.0.0.1" && lanIp !== "localhost" ? lanIp : typeof window !== "undefined" && window.location.hostname !== "localhost" ? window.location.hostname : "127.0.0.1";
-	const portToUse = lanPort || 8432;
-	const displayAddress = `${hostToUse}:${portToUse}`;
-	const qrAddress = `http://${hostToUse}:${portToUse}/?room=${encodeURIComponent(sessionId)}&host=${encodeURIComponent(hostToUse)}&port=${portToUse}&pin=${encodeURIComponent(pin)}`;
+	const [joinAddress, setJoinAddress] = (0, import_react.useState)("");
+	const [joinRoom, setJoinRoom] = (0, import_react.useState)("");
+	const [joinPin, setJoinPin] = (0, import_react.useState)("");
+	const [joinKey, setJoinKey] = (0, import_react.useState)("");
+	const [showJoinKey, setShowJoinKey] = (0, import_react.useState)(false);
 	(0, import_react.useEffect)(() => {
-		if (isOpen && qrAddress) import_browser.toDataURL(qrAddress, {
-			width: 160,
+		if (isOpen) {
+			setActiveTab(remotePcTarget ? "join" : "host");
+			if (remotePcTarget) {
+				const hasScheme = /^(https?|wss?):\/\//i.test(remotePcTarget.host);
+				setJoinAddress(hasScheme ? remotePcTarget.host : `${remotePcTarget.host}:${remotePcTarget.port}`);
+			} else setJoinAddress("");
+			setJoinRoom("");
+			setJoinPin("");
+			setJoinKey("");
+			setShowJoinKey(false);
+		}
+	}, [isOpen, remotePcTarget]);
+	const useHttps = !isElectron && typeof window !== "undefined" && window.location.protocol === "https:";
+	const hostToUse = lanIp && lanIp !== "127.0.0.1" && lanIp !== "localhost" ? lanIp.replace(/^https?:\/\//i, "").replace(/\/.*$/, "") : typeof window !== "undefined" && window.location.hostname !== "localhost" ? window.location.hostname : "127.0.0.1";
+	const portToUse = useHttps ? typeof window !== "undefined" && window.location.port ? parseInt(window.location.port, 10) : 443 : lanPort || 8432;
+	const displayAddress = useHttps && typeof window !== "undefined" ? window.location.host : `${hostToUse}:${portToUse}`;
+	const qrOrigin = useHttps && typeof window !== "undefined" ? window.location.origin : `http://${hostToUse}:${portToUse}`;
+	const keyFragment = e2eeEnabled && e2eeKey.trim() ? `#k=${encodeURIComponent(e2eeKey.trim())}` : "";
+	const qrAddress = useHttps ? `${qrOrigin}/?room=${encodeURIComponent(sessionId)}&pin=${encodeURIComponent(pin)}${keyFragment}` : `${qrOrigin}/?room=${encodeURIComponent(sessionId)}&host=${encodeURIComponent(hostToUse)}&port=${portToUse}&pin=${encodeURIComponent(pin)}${keyFragment}`;
+	(0, import_react.useEffect)(() => {
+		if (isOpen && activeTab === "host" && qrAddress) import_browser.toDataURL(qrAddress, {
+			width: 192,
 			margin: 1,
+			errorCorrectionLevel: "M",
 			color: {
 				dark: "#0a0a0a",
 				light: "#ffffff"
 			}
-		}).then((url) => setQrDataUrl(url)).catch(console.error);
-	}, [isOpen, qrAddress]);
+		}).then((url) => setQrDataUrl(url)).catch(() => setQrDataUrl(""));
+	}, [
+		isOpen,
+		activeTab,
+		qrAddress
+	]);
 	if (!isOpen) return null;
-	const handleCopy = async () => {
+	const handleCopyText = async (value, field) => {
+		if (!value) return;
 		try {
-			await navigator.clipboard.writeText(displayAddress);
-			setCopied(true);
-			setTimeout(() => setCopied(false), 1500);
+			await navigator.clipboard.writeText(value);
+			setCopiedField(field);
+			setTimeout(() => setCopiedField((prev) => prev === field ? null : prev), 1500);
 		} catch {}
 	};
-	const handleConnect = (e) => {
+	const handleLegacyConnect = (e) => {
 		e.preventDefault();
 		if (onUpdateLanTarget && targetInput.trim()) {
 			onUpdateLanTarget(targetInput.trim());
 			onClose();
 		}
 	};
+	const handleJoinSubmit = (e) => {
+		e.preventDefault();
+		if (!onJoinRemotePc || !joinAddress.trim()) return;
+		onJoinRemotePc(joinAddress.trim(), joinPin.trim(), joinKey.trim() || void 0, joinRoom.trim() || void 0);
+		onClose();
+	};
+	const showRoomInputInJoin = /^(https|wss):\/\//i.test(joinAddress.trim()) && !/[?&]room=/i.test(joinAddress);
+	const renderDeviceIcon = (deviceType) => {
+		if (deviceType === "desktop") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Monitor, { className: "w-3 h-3 text-neutral-400 shrink-0" });
+		if (deviceType === "tablet") return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Tablet, { className: "w-3 h-3 text-neutral-400 shrink-0" });
+		return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Smartphone, { className: "w-3 h-3 text-neutral-400 shrink-0" });
+	};
+	const remoteDisplay = remotePcTarget ? /^(https?|wss?):\/\//i.test(remotePcTarget.host) ? remotePcTarget.host : `${remotePcTarget.host}:${remotePcTarget.port}` : "";
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in",
 		onClick: onClose,
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "w-full max-w-[235px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
+			className: "w-full max-w-[260px] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
 			onClick: (e) => e.stopPropagation(),
 			children: [
+				onJoinRemotePc && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid grid-cols-2 p-0.5 bg-white/[0.07] rounded-xl",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => setActiveTab("host"),
+						className: `py-1 rounded-[10px] text-[11px] font-semibold transition-all cursor-pointer ${activeTab === "host" ? "bg-white/15 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
+						children: "Host"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => setActiveTab("join"),
+						className: `py-1 rounded-[10px] text-[11px] font-semibold transition-all cursor-pointer flex items-center justify-center gap-1 ${activeTab === "join" ? "bg-white/15 text-white shadow-sm" : "text-neutral-400 hover:text-neutral-200"}`,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Join PC" }), remotePcTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "w-1.5 h-1.5 rounded-full bg-emerald-400" })]
+					})]
+				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-center gap-1.5",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2 h-2 rounded-full ${connectedClients > 0 ? "bg-emerald-400 animate-pulse" : "bg-amber-400"}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "text-xs font-semibold text-neutral-200 tracking-tight",
-						children: connectedClients > 0 ? `${connectedClients} Synced` : "Wi-Fi Sync"
-					})]
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `w-2 h-2 rounded-full ${connectedClients > 0 ? "bg-emerald-400 animate-pulse" : "bg-amber-400"}` }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-xs font-semibold text-neutral-200 tracking-tight",
+							children: activeTab === "join" ? remotePcTarget ? "Joined Remote PC" : "Pair With PC" : connectedClients > 0 ? `${connectedClients} Synced` : "Wi-Fi Sync"
+						}),
+						e2eeEnabled && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							title: "End-to-End Encrypted (AES-256-GCM)",
+							className: "text-emerald-400",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3 h-3" })
+						})
+					]
 				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "flex items-center justify-center p-2 bg-white rounded-xl mx-auto w-32 h-32",
-					children: qrDataUrl ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
-						src: qrDataUrl,
-						alt: "QR",
-						className: "w-full h-full object-contain"
-					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "text-neutral-400 text-[10px]",
-						children: "..."
-					})
-				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "text-[11px] text-neutral-400 font-medium",
-						children: "PIN"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-2",
+				activeTab === "host" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "flex items-center justify-center p-2 bg-white rounded-xl mx-auto w-32 h-32",
+						children: qrDataUrl ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+							src: qrDataUrl,
+							alt: "Pairing QR code",
+							className: "w-full h-full object-contain"
+						}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "text-neutral-400 text-[10px]",
+							children: "..."
+						})
+					}),
+					(isHostedWeb || sessionId !== "DEFAULT") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-							className: "font-mono text-xs font-bold tracking-[0.2em] text-amber-300",
-							children: pin
-						}), onRegeneratePin && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-							type: "button",
-							onClick: onRegeneratePin,
-							title: "New PIN",
-							className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3" })
+							className: "text-[11px] text-neutral-400 font-medium",
+							children: "Room"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 min-w-0",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "font-mono text-[11px] font-semibold tracking-wider text-neutral-100 truncate",
+									children: sessionId
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => handleCopyText(sessionId, "room"),
+									title: "Copy room ID",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0",
+									children: copiedField === "room" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3 h-3 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Copy, { className: "w-3 h-3" })
+								}),
+								onRegenerateRoom && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: onRegenerateRoom,
+									title: "New private room",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3" })
+								})
+							]
 						})]
-					})]
-				}),
-				allIps && allIps.length > 1 && onSelectIp && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
-					value: hostToUse,
-					onChange: (e) => onSelectIp(e.target.value),
-					className: "w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl text-[11px] font-mono text-neutral-200 outline-none cursor-pointer",
-					children: allIps.map((adapter) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
-						value: adapter.ip,
-						className: "bg-neutral-900",
-						children: [adapter.name ? `${adapter.name}: ` : "", adapter.ip]
-					}, adapter.ip))
-				}),
-				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "text-[11px] font-mono text-neutral-300 truncate select-all",
-						children: displayAddress
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						onClick: handleCopy,
-						className: "text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0 ml-1.5",
-						title: "Copy IP",
-						children: copied ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Copy, { className: "w-3.5 h-3.5" })
-					})]
-				}),
-				onUpdateLanTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
-					onSubmit: handleConnect,
-					className: "flex items-center gap-1.5",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-						type: "text",
-						value: targetInput,
-						onChange: (e) => setTargetInput(e.target.value),
-						placeholder: "PC IP...",
-						className: "flex-1 min-w-0 px-2.5 py-1 bg-white/[0.07] text-[11px] text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "submit",
-						disabled: !targetInput.trim(),
-						className: "p-1.5 bg-white/15 hover:bg-white/25 disabled:opacity-30 text-white rounded-xl transition-all cursor-pointer shrink-0",
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3 h-3" })
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[11px] text-neutral-400 font-medium",
+							children: "PIN"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "font-mono text-xs font-bold tracking-[0.2em] text-amber-300",
+									children: pin
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => handleCopyText(pin, "pin"),
+									title: "Copy PIN",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
+									children: copiedField === "pin" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3 h-3 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Copy, { className: "w-3 h-3" })
+								}),
+								onRegeneratePin && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: onRegeneratePin,
+									title: "New PIN",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3" })
+								})
+							]
+						})]
+					}),
+					(onToggleE2ee || e2eeKey) && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "px-2.5 py-1.5 bg-white/[0.07] rounded-xl space-y-1",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-1.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5 min-w-0",
+								children: [e2eeEnabled ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3 h-3 text-emerald-400 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LockOpen, { className: "w-3 h-3 text-neutral-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-[11px] text-neutral-300 font-medium truncate",
+									children: "E2EE"
+								})]
+							}), onToggleE2ee && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: onToggleE2ee,
+								className: `px-2 py-0.5 rounded-lg text-[10px] font-semibold tracking-wide transition-colors cursor-pointer ${e2eeEnabled ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30" : "bg-white/10 text-neutral-400 hover:bg-white/15 hover:text-neutral-200"}`,
+								children: e2eeEnabled ? "ON" : "OFF"
+							})]
+						}), e2eeEnabled && e2eeKey && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between pt-0.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "font-mono text-[10px] text-neutral-400 truncate",
+								children: getShortKeyFingerprint(e2eeKey)
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-2 shrink-0 ml-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => handleCopyText(e2eeKey, "key"),
+									title: "Copy encryption key",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
+									children: copiedField === "key" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3 h-3 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Copy, { className: "w-3 h-3" })
+								}), onRegenerateE2eeKey && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: onRegenerateE2eeKey,
+									title: "Rotate encryption key",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3" })
+								})]
+							})]
+						})]
+					}),
+					allIps && allIps.length > 1 && onSelectIp && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
+						value: hostToUse,
+						onChange: (e) => onSelectIp(e.target.value),
+						className: "w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl text-[11px] font-mono text-neutral-200 outline-none cursor-pointer",
+						children: allIps.map((adapter) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
+							value: adapter.ip,
+							className: "bg-neutral-900",
+							children: [adapter.name ? `${adapter.name}: ` : "", adapter.ip]
+						}, adapter.ip))
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[11px] font-mono text-neutral-300 truncate select-all",
+							children: displayAddress
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 shrink-0 ml-1.5",
+							children: [useHttps && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => handleCopyText(qrAddress, "link"),
+								className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
+								title: "Copy full pairing invite link",
+								children: copiedField === "link" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link2, { className: "w-3.5 h-3.5" })
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => handleCopyText(displayAddress, "ip"),
+								className: "text-neutral-400 hover:text-white transition-colors cursor-pointer",
+								title: useHttps ? "Copy host" : "Copy IP",
+								children: copiedField === "ip" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Copy, { className: "w-3.5 h-3.5" })
+							})]
+						})]
+					}),
+					connectedDeviceList.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "bg-white/[0.05] rounded-xl p-2 space-y-1",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "text-[10px] font-medium text-neutral-400 px-0.5",
+							children: "Devices"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "space-y-1 max-h-24 overflow-y-auto",
+							children: connectedDeviceList.map((dev) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg bg-white/[0.05]",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-1.5 min-w-0",
+									children: [renderDeviceIcon(dev.deviceType), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-[11px] text-neutral-200 truncate",
+										children: dev.deviceName || "Device"
+									})]
+								}), onKickDevice && !remotePcTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => onKickDevice(dev.deviceId, dev.deviceName),
+									title: `Disconnect ${dev.deviceName || "device"}`,
+									className: "px-1.5 py-0.5 rounded-md bg-red-500/15 hover:bg-red-500/30 text-red-300 text-[10px] font-medium flex items-center gap-0.5 shrink-0 transition-colors cursor-pointer",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserMinus, { className: "w-2.5 h-2.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Kick" })]
+								})]
+							}, dev.deviceId))
+						})]
+					}),
+					remotePcTarget && onReturnToLocalHost && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => {
+							onReturnToLocalHost();
+							onClose();
+						},
+						className: "w-full py-1.5 px-2.5 rounded-xl bg-white/[0.08] hover:bg-white/15 text-[11px] font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Return to Local Host" })]
+					}),
+					onUpdateLanTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
+						onSubmit: handleLegacyConnect,
+						className: "flex items-center gap-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+							type: "text",
+							value: targetInput,
+							onChange: (e) => setTargetInput(e.target.value),
+							placeholder: "PC IP...",
+							className: "flex-1 min-w-0 px-2.5 py-1 bg-white/[0.07] text-[11px] text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "submit",
+							disabled: !targetInput.trim(),
+							className: "p-1.5 bg-white/15 hover:bg-white/25 disabled:opacity-30 text-white rounded-xl transition-all cursor-pointer shrink-0",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3 h-3" })
+						})]
+					})
+				] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "space-y-2",
+					children: [remotePcTarget && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "px-2.5 py-2 bg-emerald-500/10 rounded-xl space-y-1.5",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[10px] text-emerald-300/90 font-medium",
+								children: "Active Target"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "font-mono text-[11px] text-neutral-100 truncate",
+								children: remoteDisplay
+							}),
+							onReturnToLocalHost && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => {
+									onReturnToLocalHost();
+									onClose();
+								},
+								className: "w-full py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium text-neutral-100 flex items-center justify-center gap-1 transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-3 h-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Return to Host" })]
+							})
+						]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
+						onSubmit: handleJoinSubmit,
+						className: "space-y-2",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "space-y-1",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-[10px] text-neutral-400 px-0.5",
+									children: "PC IP, https:// URL, or Invite Link"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "text",
+									value: joinAddress,
+									onChange: (e) => setJoinAddress(e.target.value),
+									placeholder: "192.168.1.10:8432 or link",
+									autoComplete: "off",
+									spellCheck: false,
+									className: "w-full px-2.5 py-1.5 bg-white/[0.07] focus:bg-white/[0.11] rounded-xl font-mono text-[11px] text-white outline-none placeholder:text-neutral-500 transition-colors"
+								})]
+							}),
+							showRoomInputInJoin && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "space-y-1",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-[10px] text-neutral-400 px-0.5",
+									children: "Room ID (optional)"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "text",
+									maxLength: 24,
+									value: joinRoom,
+									onChange: (e) => setJoinRoom(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, "")),
+									placeholder: "e.g. K7M9P2X4",
+									autoComplete: "off",
+									spellCheck: false,
+									className: "w-full px-2.5 py-1.5 bg-white/[0.07] focus:bg-white/[0.11] rounded-xl font-mono text-[11px] text-white tracking-wider outline-none placeholder:text-neutral-500 transition-colors"
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "space-y-1",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-[10px] text-neutral-400 px-0.5",
+									children: "4-digit PIN"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "text",
+									inputMode: "numeric",
+									maxLength: 4,
+									value: joinPin,
+									onChange: (e) => setJoinPin(e.target.value.replace(/\D/g, "").slice(0, 4)),
+									placeholder: "••••",
+									autoComplete: "off",
+									className: "w-full px-2.5 py-1.5 bg-white/[0.07] focus:bg-white/[0.11] rounded-xl font-mono text-xs font-bold tracking-[0.25em] text-amber-300 text-center outline-none placeholder:text-neutral-500 placeholder:tracking-widest transition-colors"
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "space-y-1",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+									className: "flex items-center gap-1 text-[10px] text-neutral-400 px-0.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-2.5 h-2.5 text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "E2EE Key (optional)" })]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center bg-white/[0.07] focus-within:bg-white/[0.11] rounded-xl px-2.5 py-1.5 gap-1.5 transition-colors",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+										type: showJoinKey ? "text" : "password",
+										value: joinKey,
+										onChange: (e) => setJoinKey(e.target.value),
+										placeholder: "Paste key or passphrase",
+										autoComplete: "off",
+										spellCheck: false,
+										className: "flex-1 min-w-0 bg-transparent font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setShowJoinKey((v) => !v),
+										title: showJoinKey ? "Hide key" : "Show key",
+										className: "text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0",
+										children: showJoinKey ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EyeOff, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Eye, { className: "w-3.5 h-3.5" })
+									})]
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "submit",
+								disabled: !joinAddress.trim(),
+								className: "w-full py-1.5 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-35 active:scale-[0.98] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Connect" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowRight, { className: "w-3.5 h-3.5" })]
+							})
+						]
 					})]
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -44308,9 +45003,13 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-7 h-7" })
 						})
 					]
-				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 					className: "text-[11px] text-amber-300/90 text-center py-2",
-					children: scannerError
+					children: [scannerError, " — paste an invite link or IP below"]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "text-[10px] text-neutral-400 text-center leading-tight px-1",
+					children: "Camera scans QR codes on-device only. No images are saved or uploaded."
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
 					onSubmit: handleManualSubmit,
@@ -44319,7 +45018,7 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 						type: "text",
 						value: manualInput,
 						onChange: (e) => setManualInput(e.target.value),
-						placeholder: "PC IP...",
+						placeholder: "https:// link or IP...",
 						className: "flex-1 min-w-0 px-2.5 py-1.5 bg-white/[0.07] text-xs text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "submit",
@@ -44339,9 +45038,8 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 	});
 };
 // src/components/PermissionsModal.tsx
-var PermissionsModal = ({ isOpen, onClose }) => {
+var PermissionsModal = ({ isOpen, onClose, onOpenPrivacy }) => {
 	const [cameraStatus, setCameraStatus] = (0, import_react.useState)("prompt");
-	const [notificationStatus, setNotificationStatus] = (0, import_react.useState)("prompt");
 	const [clipboardStatus, setClipboardStatus] = (0, import_react.useState)("granted");
 	const [networkStatus, setNetworkStatus] = (0, import_react.useState)("granted");
 	const checkPermissions = async () => {
@@ -44350,7 +45048,6 @@ var PermissionsModal = ({ isOpen, onClose }) => {
 			setCameraStatus(camQuery.state);
 			camQuery.onchange = () => setCameraStatus(camQuery.state);
 		} catch {}
-		if ("Notification" in window) setNotificationStatus(Notification.permission === "granted" ? "granted" : Notification.permission === "denied" ? "denied" : "prompt");
 		if (navigator.onLine) setNetworkStatus("granted");
 	};
 	(0, import_react.useEffect)(() => {
@@ -44363,15 +45060,6 @@ var PermissionsModal = ({ isOpen, onClose }) => {
 			setCameraStatus("granted");
 		} catch {
 			setCameraStatus("denied");
-		}
-	};
-	const requestNotification = async () => {
-		triggerHaptic();
-		if ("Notification" in window) try {
-			const result = await Notification.requestPermission();
-			setNotificationStatus(result === "granted" ? "granted" : result === "denied" ? "denied" : "prompt");
-		} catch {
-			setNotificationStatus("denied");
 		}
 	};
 	const testClipboard = async () => {
@@ -44388,7 +45076,7 @@ var PermissionsModal = ({ isOpen, onClose }) => {
 		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in select-none",
 		onClick: onClose,
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "w-full max-w-[230px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5",
+			className: "w-full max-w-[250px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5",
 			onClick: (e) => e.stopPropagation(),
 			children: [
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -44404,6 +45092,7 @@ var PermissionsModal = ({ isOpen, onClose }) => {
 						{
 							id: "camera",
 							name: "Camera",
+							purpose: "Scan pairing QR codes on-device",
 							icon: Camera,
 							status: cameraStatus,
 							action: requestCamera
@@ -44411,20 +45100,15 @@ var PermissionsModal = ({ isOpen, onClose }) => {
 						{
 							id: "clipboard",
 							name: "Clipboard",
+							purpose: "Copy & paste only when tapped",
 							icon: Clipboard,
 							status: clipboardStatus,
 							action: testClipboard
 						},
 						{
-							id: "notification",
-							name: "Alerts",
-							icon: Bell,
-							status: notificationStatus,
-							action: requestNotification
-						},
-						{
 							id: "network",
-							name: "Wi-Fi",
+							name: "Network",
+							purpose: "Sync encrypted notes with host",
 							icon: Wifi,
 							status: networkStatus,
 							action: () => {}
@@ -44433,27 +45117,421 @@ var PermissionsModal = ({ isOpen, onClose }) => {
 						const Icon = item.icon;
 						const isGranted = item.status === "granted";
 						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex items-center justify-between px-3 py-1.5 bg-white/[0.07] rounded-xl",
+							className: "flex items-center justify-between gap-2 px-2.5 py-2 bg-white/[0.07] rounded-xl",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center gap-2",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "w-3.5 h-3.5 text-neutral-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "text-xs text-neutral-200",
-									children: item.name
+								className: "flex items-start gap-2 min-w-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "w-3.5 h-3.5 text-neutral-400 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "text-xs text-neutral-200 leading-tight",
+										children: item.name
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "text-[10px] text-neutral-400 leading-tight mt-0.5",
+										children: item.purpose
+									})]
 								})]
-							}), isGranted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-400" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							}), isGranted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-400 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
 								onClick: item.action,
-								className: "px-2.5 py-0.5 rounded-lg bg-amber-400 text-neutral-950 text-[10px] font-semibold cursor-pointer",
-								children: "Allow"
+								className: "px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[10px] font-semibold cursor-pointer shrink-0 transition-colors",
+								children: item.status === "denied" ? "Retry" : "Allow"
 							})]
 						}, item.id);
 					})
 				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: `grid gap-2 pt-0.5 ${onOpenPrivacy ? "grid-cols-2" : "grid-cols-1"}`,
+					children: [onOpenPrivacy && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => {
+							onClose();
+							onOpenPrivacy();
+						},
+						className: "py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-300 flex items-center justify-center gap-1 transition-all cursor-pointer",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShieldCheck, { className: "w-3 h-3 text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Privacy" })]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: onClose,
+						className: "py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer",
+						children: "Close"
+					})]
+				})
+			]
+		})
+	});
+};
+// src/components/PrivacyPolicyModal.tsx
+var PrivacyPolicyModal = ({ isOpen, onClose }) => {
+	if (!isOpen) return null;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in select-none",
+		onClick: onClose,
+		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "w-full max-w-[270px] max-h-[85vh] flex flex-col bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5",
+			onClick: (e) => e.stopPropagation(),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center justify-center gap-1.5 shrink-0",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShieldCheck, { className: "w-3.5 h-3.5 text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-xs font-semibold text-neutral-200 tracking-tight",
+						children: "Privacy Policy"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "overflow-y-auto space-y-2 pr-0.5 text-[11px] leading-relaxed text-neutral-300 select-text",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-neutral-400 text-[10px]",
+							children: "No accounts, no ads, and no third-party analytics or trackers."
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white/[0.05] rounded-xl p-2 space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[11px] font-semibold text-neutral-100",
+								children: "Local Storage"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-[10px] text-neutral-300",
+								children: "Notes, clip history, pairing PINs, and encryption keys stay on your device. Android cloud backups are disabled to keep your keys private."
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white/[0.05] rounded-xl p-2 space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[11px] font-semibold text-neutral-100",
+								children: "Encrypted Sync"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-[10px] text-neutral-300",
+								children: "When paired, updates travel over encrypted connections (HTTPS/WSS). With AES-256-GCM E2EE enabled, your key is shared only via QR fragment or manual entry and never sent to servers."
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white/[0.05] rounded-xl p-2 space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[11px] font-semibold text-neutral-100",
+								children: "Permissions"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+								className: "text-[10px] text-neutral-300",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Camera:" }),
+									" On-device QR scanning only; no images are saved or uploaded.",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Clipboard:" }),
+									" Accessed only when you tap Copy or Paste.",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("br", {}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Network:" }),
+									" Used strictly to sync with your chosen device or room."
+								]
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "bg-white/[0.05] rounded-xl p-2 space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[11px] font-semibold text-neutral-100",
+								children: "Data Deletion"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-[10px] text-neutral-300",
+								children: "Delete notes or clear history anytime inside the app. Uninstalling removes all local notes, PINs, and encryption keys."
+							})]
+						})
+					]
+				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 					type: "button",
 					onClick: onClose,
-					className: "w-full py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer",
+					className: "w-full py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer shrink-0",
 					children: "Close"
 				})
+			]
+		})
+	});
+};
+// src/utils/updater.ts
+var BUILD_APP_VERSION = String("1.0.0").trim().replace(/^v/i, "");
+var BUILD_GITHUB_REPO = String("").trim();
+var STORAGE_KEY_REPO = "notejotter_github_repo";
+var STORAGE_KEY_SKIPPED = "notejotter_skipped_version";
+var TRUSTED_GITHUB_HOSTS = /* @__PURE__ */ new Set([
+	"github.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"github-releases.githubusercontent.com"
+]);
+function getBuildAppVersion() {
+	return BUILD_APP_VERSION || "1.0.0";
+}
+function isTrustedGitHubUrl(rawUrl) {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.protocol !== "https:") return false;
+		return TRUSTED_GITHUB_HOSTS.has(parsed.hostname.toLowerCase());
+	} catch {
+		return false;
+	}
+}
+function parseGitHubRepo(input) {
+	const trimmed = (input || "").trim();
+	if (!trimmed) return null;
+	let candidate = trimmed;
+	if (/^https?:\/\//i.test(trimmed)) try {
+		const parsed = new URL(trimmed);
+		if (parsed.hostname.toLowerCase() !== "github.com") return null;
+		const parts = parsed.pathname.split("/").filter(Boolean);
+		if (parts.length < 2) return null;
+		candidate = `${parts[0]}/${parts[1].replace(/\.git$/i, "")}`;
+	} catch {
+		return null;
+	}
+	else {
+		candidate = candidate.replace(/^github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+		const parts = candidate.split("/").filter(Boolean);
+		if (parts.length >= 2) candidate = `${parts[0]}/${parts[1]}`;
+	}
+	return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(candidate) ? candidate : null;
+}
+function getConfiguredGitHubRepo() {
+	try {
+		const saved = localStorage.getItem(STORAGE_KEY_REPO);
+		if (saved) {
+			const parsed = parseGitHubRepo(saved);
+			if (parsed) return parsed;
+		}
+	} catch {}
+	return parseGitHubRepo(BUILD_GITHUB_REPO) || "";
+}
+function setConfiguredGitHubRepo(raw) {
+	const trimmed = (raw || "").trim();
+	if (!trimmed) {
+		try {
+			localStorage.removeItem(STORAGE_KEY_REPO);
+		} catch {}
+		return parseGitHubRepo(BUILD_GITHUB_REPO);
+	}
+	const parsed = parseGitHubRepo(trimmed);
+	if (!parsed) return null;
+	try {
+		localStorage.setItem(STORAGE_KEY_REPO, parsed);
+	} catch {}
+	return parsed;
+}
+function getSkippedVersion() {
+	try {
+		return (localStorage.getItem(STORAGE_KEY_SKIPPED) || "").trim().replace(/^v/i, "");
+	} catch {
+		return "";
+	}
+}
+function setSkippedVersion(version) {
+	const clean = (version || "").trim().replace(/^v/i, "");
+	if (!clean) return;
+	try {
+		localStorage.setItem(STORAGE_KEY_SKIPPED, clean);
+	} catch {}
+}
+function clearSkippedVersion() {
+	try {
+		localStorage.removeItem(STORAGE_KEY_SKIPPED);
+	} catch {}
+}
+function normalizeVersion(raw) {
+	return (raw || "").trim().replace(/^v/i, "").split(/[-+]/)[0] || "0.0.0";
+}
+function compareSemver(a, b) {
+	const pa = normalizeVersion(a).split(".").map((n) => parseInt(n, 10) || 0);
+	const pb = normalizeVersion(b).split(".").map((n) => parseInt(n, 10) || 0);
+	const len = Math.max(pa.length, pb.length, 3);
+	for (let i = 0; i < len; i++) {
+		const va = pa[i] || 0;
+		const vb = pb[i] || 0;
+		if (va > vb) return 1;
+		if (va < vb) return -1;
+	}
+	return 0;
+}
+function extractPlainHighlights(body) {
+	if (typeof body !== "string" || !body.trim()) return [];
+	return body.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^[-*•]\s+/.test(line)).map((line) => line.replace(/^[-*•]\s+/, "").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").trim()).filter((line) => line.length > 0 && !/^(Windows Desktop|Android Mobile):/i.test(line)).slice(0, 4);
+}
+async function checkForGitHubUpdate(platform, repoOverride, currentVersionOverride) {
+	const currentVersion = normalizeVersion(currentVersionOverride || BUILD_APP_VERSION);
+	const repo = repoOverride ? parseGitHubRepo(repoOverride) : getConfiguredGitHubRepo();
+	if (!repo) return {
+		status: "unconfigured",
+		currentVersion
+	};
+	if (typeof navigator !== "undefined" && navigator.onLine === false) return {
+		status: "offline",
+		currentVersion
+	};
+	const controller = new AbortController();
+	const timeoutId = setTimeout(() => controller.abort(), 6500);
+	try {
+		const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+			headers: { Accept: "application/vnd.github+json" },
+			cache: "no-store",
+			signal: controller.signal
+		});
+		clearTimeout(timeoutId);
+		if (res.status === 404) return {
+			status: "error",
+			currentVersion,
+			message: "No published release found"
+		};
+		if (res.status === 403) return {
+			status: "error",
+			currentVersion,
+			message: "Rate limited — try again soon"
+		};
+		if (!res.ok) return {
+			status: "error",
+			currentVersion,
+			message: "Could not reach GitHub Releases"
+		};
+		const data = await res.json();
+		const tagName = typeof data?.tag_name === "string" ? data.tag_name.trim() : "";
+		const latestVersion = normalizeVersion(tagName);
+		if (!tagName || !latestVersion || latestVersion === "0.0.0") return {
+			status: "error",
+			currentVersion,
+			message: "Invalid release tag"
+		};
+		const releaseUrl = typeof data?.html_url === "string" && isTrustedGitHubUrl(data.html_url) ? data.html_url : `https://github.com/${repo}/releases/latest`;
+		if (compareSemver(latestVersion, currentVersion) <= 0) return {
+			status: "up-to-date",
+			currentVersion,
+			latestVersion
+		};
+		const assets = Array.isArray(data?.assets) ? data.assets : [];
+		const preferredExt = platform === "windows" ? ".exe" : ".apk";
+		const matchedAsset = assets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(preferredExt) && typeof a?.browser_download_url === "string" && isTrustedGitHubUrl(a.browser_download_url));
+		const downloadUrl = matchedAsset?.browser_download_url || releaseUrl;
+		const skipped = getSkippedVersion();
+		const isSkipped = Boolean(skipped && compareSemver(latestVersion, skipped) === 0);
+		return {
+			status: "update-available",
+			release: {
+				currentVersion,
+				latestVersion,
+				tagName,
+				releaseName: typeof data?.name === "string" && data.name.trim() ? data.name.trim() : `v${latestVersion}`,
+				releaseUrl,
+				downloadUrl,
+				assetName: matchedAsset?.name || null,
+				publishedAt: typeof data?.published_at === "string" ? data.published_at : null,
+				highlights: extractPlainHighlights(data?.body),
+				isSkipped
+			}
+		};
+	} catch {
+		clearTimeout(timeoutId);
+		return {
+			status: "offline",
+			currentVersion
+		};
+	}
+}
+// src/components/UpdateModal.tsx
+var UpdateModal = ({ isOpen, release, platform, isElectron, onClose, onSkipVersion, onDownloadStart }) => {
+	if (!isOpen || !release) return null;
+	const safeDownloadUrl = isTrustedGitHubUrl(release.downloadUrl) ? release.downloadUrl : isTrustedGitHubUrl(release.releaseUrl) ? release.releaseUrl : "";
+	const safeReleaseUrl = isTrustedGitHubUrl(release.releaseUrl) ? release.releaseUrl : "";
+	const handleElectronDownload = () => {
+		if (!safeDownloadUrl) return;
+		onDownloadStart(release);
+		onClose();
+	};
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in select-none",
+		onClick: onClose,
+		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "w-full max-w-[260px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5",
+			onClick: (e) => e.stopPropagation(),
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center justify-center gap-1.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowDownToLine, { className: "w-3.5 h-3.5 text-emerald-400 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-xs font-semibold text-neutral-100 tracking-tight",
+						children: "Update Available"
+					})]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex flex-col items-center gap-1 bg-white/[0.06] rounded-xl py-2 px-3",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "font-mono text-[11px] flex items-center gap-1.5",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "text-neutral-400",
+									children: ["v", release.currentVersion]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "text-neutral-500",
+									children: "→"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "text-emerald-300 font-semibold",
+									children: ["v", release.latestVersion]
+								})
+							]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[10px] text-neutral-400",
+							children: platform === "windows" ? "Windows Setup (.exe)" : "Android Package (.apk)"
+						}),
+						release.isSkipped && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[9px] text-amber-300/90",
+							children: "Previously skipped"
+						})
+					]
+				}),
+				release.highlights.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", {
+					className: "bg-white/[0.04] rounded-xl p-2.5 space-y-1 max-h-24 overflow-y-auto text-[10px] text-neutral-300 leading-snug list-disc pl-5",
+					children: release.highlights.map((line, i) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: line }, i))
+				}),
+				safeDownloadUrl && (isElectron ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+					type: "button",
+					onClick: handleElectronDownload,
+					className: "w-full py-1.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 active:scale-[0.98] text-xs font-semibold text-emerald-200 flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowDownToLine, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Update Now" })]
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
+					href: safeDownloadUrl,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					onClick: () => {
+						onDownloadStart(release);
+						onClose();
+					},
+					className: "w-full py-1.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 active:scale-[0.98] text-xs font-semibold text-emerald-200 flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowDownToLine, { className: "w-3.5 h-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Download Update" })]
+				})),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "grid grid-cols-2 gap-2",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => onSkipVersion(release.latestVersion),
+						className: "py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-[0.98] text-[11px] font-medium text-neutral-300 transition-all cursor-pointer truncate px-2",
+						title: `Stop alerts for v${release.latestVersion}`,
+						children: ["Skip v", release.latestVersion]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: onClose,
+						className: "py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-[11px] font-medium text-neutral-200 transition-all cursor-pointer",
+						children: "Later"
+					})]
+				}),
+				safeReleaseUrl && safeReleaseUrl !== safeDownloadUrl && (isElectron ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+					type: "button",
+					onClick: () => {
+						window.electronAPI?.openExternal?.(safeReleaseUrl);
+					},
+					className: "w-full text-center text-[10px] text-neutral-400 hover:text-neutral-200 flex items-center justify-center gap-1 transition-colors cursor-pointer",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Release Notes" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" })]
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
+					href: safeReleaseUrl,
+					target: "_blank",
+					rel: "noopener noreferrer",
+					className: "w-full text-center text-[10px] text-neutral-400 hover:text-neutral-200 flex items-center justify-center gap-1 transition-colors",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Release Notes" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "w-2.5 h-2.5" })]
+				}))
 			]
 		})
 	});
@@ -44479,7 +45557,7 @@ var PinModal = ({ isOpen, onClose, onSubmitPin, errorMessage }) => {
 				inputRefs.current[0]?.focus();
 			}, 100);
 		}
-	}, [isOpen]);
+	}, [isOpen, errorMessage]);
 	if (!isOpen) return null;
 	const handleDigitChange = (index, val) => {
 		const clean = val.replace(/\D/g, "").slice(-1);
@@ -44555,8 +45633,8 @@ var PinModal = ({ isOpen, onClose, onSubmitPin, errorMessage }) => {
 						}, idx))
 					}),
 					errorMessage && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-						className: "text-[11px] text-red-400 text-center leading-none",
-						children: "Incorrect PIN"
+						className: "text-[11px] text-red-400 text-center leading-snug break-words",
+						children: errorMessage
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
@@ -44570,18 +45648,71 @@ var PinModal = ({ isOpen, onClose, onSubmitPin, errorMessage }) => {
 	});
 };
 // src/components/TroubleshootModal.tsx
-var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, onUpdateTarget }) => {
+function buildHealthCheckUrl(rawHost, rawPort) {
+	const trimmed = rawHost.trim();
+	if (!trimmed) return null;
+	try {
+		if (/^(https?|wss?):\/\//i.test(trimmed)) {
+			const httpLike = trimmed.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+			const parsed = new URL(httpLike);
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+			return `${parsed.origin}/api/health`;
+		}
+		const parsedPort = parseInt(rawPort.trim(), 10) || 8432;
+		const parsed = new URL(`${parsedPort === 443 ? "https" : "http"}://${trimmed}:${parsedPort}/api/health`);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+		return parsed.toString();
+	} catch {
+		return null;
+	}
+}
+var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e2eeEnabled = false, onUpdateTarget, onOpenPrivacy, appVersion = "1.0.0", skippedVersion = "", onCheckForUpdates }) => {
 	const [testStatus, setTestStatus] = (0, import_react.useState)("idle");
 	const [editIp, setEditIp] = (0, import_react.useState)(lanIp);
 	const [editPort, setEditPort] = (0, import_react.useState)(String(lanPort));
 	const [editPin, setEditPin] = (0, import_react.useState)(pin);
+	const [editKey, setEditKey] = (0, import_react.useState)(e2eeKey);
+	const [showKey, setShowKey] = (0, import_react.useState)(false);
+	const [checkingUpdate, setCheckingUpdate] = (0, import_react.useState)(false);
+	const [updateMsg, setUpdateMsg] = (0, import_react.useState)(null);
+	const [showRepoInput, setShowRepoInput] = (0, import_react.useState)(false);
+	const [repoInput, setRepoInput] = (0, import_react.useState)("");
+	(0, import_react.useEffect)(() => {
+		if (isOpen) {
+			setEditIp(lanIp);
+			setEditPort(String(lanPort));
+			setEditPin(pin);
+			setEditKey(e2eeKey);
+			setShowKey(false);
+			setTestStatus("idle");
+			setUpdateMsg(null);
+			setCheckingUpdate(false);
+			{
+				const existingRepo = getConfiguredGitHubRepo();
+				setRepoInput(existingRepo);
+				setShowRepoInput(false);
+			}
+		}
+	}, [
+		isOpen,
+		lanIp,
+		lanPort,
+		pin,
+		e2eeKey
+	]);
 	if (!isOpen) return null;
+	const isUrlMode = /^(https?|wss?):\/\//i.test(editIp.trim());
 	const runNetworkDiagnostic = async () => {
+		const healthUrl = buildHealthCheckUrl(editIp, editPort);
+		if (!healthUrl) {
+			setTestStatus("failed");
+			return;
+		}
 		setTestStatus("testing");
 		try {
 			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), 3e3);
-			const res = await fetch(`http://${editIp}:${editPort}/api/health`, {
+			const timeoutId = setTimeout(() => controller.abort(), 3500);
+			const res = await fetch(healthUrl, {
 				mode: "cors",
 				signal: controller.signal
 			});
@@ -44594,86 +45725,275 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, onUpdateTarget 
 	const handleSaveSettings = (e) => {
 		e.preventDefault();
 		if (onUpdateTarget) {
-			onUpdateTarget(editIp.trim(), parseInt(editPort.trim(), 10) || 8432, editPin.trim());
+			const cleanIp = editIp.trim();
+			const defaultPort = /^(https|wss):\/\//i.test(cleanIp) ? 443 : 8432;
+			onUpdateTarget(cleanIp, parseInt(editPort.trim(), 10) || defaultPort, editPin.trim(), editKey.trim());
 			onClose();
 		}
+	};
+	const handleManualUpdateCheck = async () => {
+		if (!onCheckForUpdates) return;
+		let repoToCheck = getConfiguredGitHubRepo();
+		if (showRepoInput && repoInput.trim()) {
+			const parsed = parseGitHubRepo(repoInput.trim());
+			if (!parsed) {
+				setUpdateMsg({
+					text: "Enter owner/repo or GitHub URL",
+					tone: "warn"
+				});
+				return;
+			}
+			setConfiguredGitHubRepo(parsed);
+			setRepoInput(parsed);
+			repoToCheck = parsed;
+			setShowRepoInput(false);
+		}
+		if (!repoToCheck) {
+			setShowRepoInput(true);
+			setUpdateMsg({
+				text: "Paste your GitHub repo link",
+				tone: "muted"
+			});
+			return;
+		}
+		setCheckingUpdate(true);
+		setUpdateMsg(null);
+		const result = await onCheckForUpdates(repoToCheck);
+		setCheckingUpdate(false);
+		if (result.status === "update-available") onClose();
+		else if (result.status === "up-to-date") setUpdateMsg({
+			text: `Up to date (v${result.currentVersion})`,
+			tone: "ok"
+		});
+		else if (result.status === "offline") setUpdateMsg({
+			text: "Offline — check when connected",
+			tone: "muted"
+		});
+		else if (result.status === "unconfigured") {
+			setShowRepoInput(true);
+			setUpdateMsg({
+				text: "Paste your GitHub repo link",
+				tone: "muted"
+			});
+		} else if (result.status === "error") setUpdateMsg({
+			text: result.message,
+			tone: "warn"
+		});
 	};
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 		className: "fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in",
 		onClick: onClose,
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "w-full max-w-[240px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
+			className: "w-full max-w-[260px] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none",
 			onClick: (e) => e.stopPropagation(),
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "text-center",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-					className: "text-xs font-semibold text-neutral-200 tracking-tight",
-					children: "Connection"
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center justify-center gap-1.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "text-xs font-semibold text-neutral-200 tracking-tight",
+						children: "Connection"
+					}), e2eeEnabled && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-3 h-3 text-emerald-400" })]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
+					onSubmit: handleSaveSettings,
+					className: "space-y-2",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "grid grid-cols-3 gap-1.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+								type: "text",
+								value: editIp,
+								onChange: (e) => setEditIp(e.target.value),
+								placeholder: "IP or https://",
+								autoComplete: "off",
+								spellCheck: false,
+								className: "col-span-2 px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+								type: "text",
+								value: editPort,
+								onChange: (e) => setEditPort(e.target.value.replace(/\D/g, "").slice(0, 5)),
+								placeholder: isUrlMode ? "443" : "8432",
+								disabled: isUrlMode,
+								className: "col-span-1 px-2 py-1.5 bg-white/[0.07] disabled:opacity-40 rounded-xl font-mono text-[11px] text-white text-center outline-none placeholder:text-neutral-500"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-1.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+								type: "text",
+								inputMode: "numeric",
+								maxLength: 4,
+								value: editPin,
+								onChange: (e) => setEditPin(e.target.value.replace(/\D/g, "").slice(0, 4)),
+								placeholder: "PIN",
+								autoComplete: "off",
+								className: "w-20 px-2 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-amber-300 font-bold tracking-widest text-center outline-none placeholder:text-neutral-500"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: runNetworkDiagnostic,
+								disabled: testStatus === "testing" || !editIp.trim(),
+								className: "flex-1 py-1.5 bg-white/[0.07] hover:bg-white/15 disabled:opacity-40 active:scale-[0.98] text-neutral-200 rounded-xl text-xs font-medium flex items-center justify-center gap-1 cursor-pointer transition-all",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${testStatus === "testing" ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Ping" })]
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "space-y-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center justify-between px-0.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "flex items-center gap-1 text-[10px] text-neutral-400",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, { className: "w-2.5 h-2.5 text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "E2EE Key" })]
+								}), editKey && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => setEditKey(""),
+									className: "text-[10px] text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer",
+									children: "Clear"
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center bg-white/[0.07] rounded-xl px-2.5 py-1.5 gap-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: showKey ? "text" : "password",
+									value: editKey,
+									onChange: (e) => setEditKey(e.target.value),
+									placeholder: "Optional key or passphrase",
+									autoComplete: "off",
+									spellCheck: false,
+									className: "flex-1 min-w-0 bg-transparent font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => setShowKey((v) => !v),
+									title: showKey ? "Hide key" : "Show key",
+									className: "text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0",
+									children: showKey ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(EyeOff, { className: "w-3.5 h-3.5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Eye, { className: "w-3.5 h-3.5" })
+								})]
+							})]
+						}),
+						testStatus === "success" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-center gap-1 text-[11px] text-emerald-400",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-3.5 h-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Reachable" })]
+						}),
+						testStatus === "failed" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-center gap-1 text-[10px] text-red-400",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TriangleAlert, { className: "w-3.5 h-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Blocked by Firewall or Wi-Fi" })]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "grid grid-cols-2 gap-2 pt-0.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: onClose,
+								className: "py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer",
+								children: "Close"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "submit",
+								className: "py-1.5 rounded-xl bg-white/15 hover:bg-white/25 active:scale-[0.98] text-xs font-medium text-white transition-all cursor-pointer",
+								children: "Save"
+							})]
+						})
+					]
+				}),
+				onCheckForUpdates && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "pt-2 border-t border-white/[0.08] space-y-1.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between px-0.5 text-[10px] text-neutral-400",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Version v", appVersion] }), skippedVersion ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "text-amber-300/80",
+								children: ["Skipped v", skippedVersion]
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => setShowRepoInput((v) => !v),
+								className: "hover:text-neutral-200 transition-colors cursor-pointer",
+								children: showRepoInput ? "Hide repo" : "Source"
+							})]
+						}),
+						showRepoInput && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+							type: "text",
+							value: repoInput,
+							onChange: (e) => setRepoInput(e.target.value),
+							placeholder: "owner/repo or GitHub URL",
+							autoComplete: "off",
+							spellCheck: false,
+							className: "w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[10px] text-white outline-none placeholder:text-neutral-500"
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							onClick: handleManualUpdateCheck,
+							disabled: checkingUpdate,
+							className: "w-full py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/15 disabled:opacity-40 active:scale-[0.98] text-[11px] font-medium text-neutral-200 flex items-center justify-center gap-1.5 transition-all cursor-pointer",
+							children: [checkingUpdate ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: "w-3 h-3 animate-spin" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowDownToLine, { className: "w-3 h-3 text-emerald-400" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: checkingUpdate ? "Checking..." : "Check for Updates" })]
+						}),
+						updateMsg && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: `text-[10px] text-center leading-snug ${updateMsg.tone === "ok" ? "text-emerald-400" : updateMsg.tone === "warn" ? "text-amber-300/90" : "text-neutral-400"}`,
+							children: updateMsg.text
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center justify-center gap-2 pt-0.5 text-[10px] text-neutral-400",
+					children: [
+						false,
+						false,
+						onOpenPrivacy && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => {
+								onClose();
+								onOpenPrivacy();
+							},
+							className: "hover:text-neutral-200 transition-colors cursor-pointer",
+							children: "Privacy Policy"
+						})
+					]
 				})
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
-				onSubmit: handleSaveSettings,
-				className: "space-y-2",
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "grid grid-cols-3 gap-1.5",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-							type: "text",
-							value: editIp,
-							onChange: (e) => setEditIp(e.target.value),
-							placeholder: "PC IP",
-							className: "col-span-2 px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white outline-none"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-							type: "text",
-							value: editPort,
-							onChange: (e) => setEditPort(e.target.value),
-							placeholder: "8432",
-							className: "col-span-1 px-2 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white text-center outline-none"
-						})]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-1.5",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-							type: "text",
-							maxLength: 4,
-							value: editPin,
-							onChange: (e) => setEditPin(e.target.value),
-							placeholder: "PIN",
-							className: "w-20 px-2 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-amber-300 font-bold tracking-widest text-center outline-none"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: runNetworkDiagnostic,
-							disabled: testStatus === "testing",
-							className: "flex-1 py-1.5 bg-white/[0.07] hover:bg-white/15 active:scale-[0.98] text-neutral-200 rounded-xl text-xs font-medium flex items-center justify-center gap-1 cursor-pointer transition-all",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `w-3 h-3 ${testStatus === "testing" ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Ping" })]
-						})]
-					}),
-					testStatus === "success" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center justify-center gap-1 text-[11px] text-emerald-400",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "w-3.5 h-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Reachable" })]
-					}),
-					testStatus === "failed" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center justify-center gap-1 text-[10px] text-red-400",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TriangleAlert, { className: "w-3.5 h-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Blocked by Firewall or Wi-Fi" })]
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "grid grid-cols-2 gap-2 pt-0.5",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-							type: "button",
-							onClick: onClose,
-							className: "py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer",
-							children: "Close"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-							type: "submit",
-							className: "py-1.5 rounded-xl bg-white/15 hover:bg-white/25 active:scale-[0.98] text-xs font-medium text-white transition-all cursor-pointer",
-							children: "Save"
-						})]
-					})
-				]
-			})]
+			]
 		})
 	});
 };
 // src/App.tsx
+function buildWebSocketUrl(rawHost, port) {
+	const trimmed = (rawHost || "").trim();
+	if (trimmed.startsWith("wss://") || trimmed.startsWith("ws://")) return trimmed;
+	if (trimmed.startsWith("https://")) try {
+		return `wss://${new URL(trimmed).host}`;
+	} catch {
+		return `wss://${trimmed.slice(8)}`;
+	}
+	if (trimmed.startsWith("http://")) try {
+		return `ws://${new URL(trimmed).host}`;
+	} catch {
+		return `ws://${trimmed.slice(7)}`;
+	}
+	const hostOnly = trimmed && trimmed !== "localhost" ? trimmed : "127.0.0.1";
+	if (hostOnly.includes(":")) return `ws://${hostOnly}`;
+	if (port === 443) return `wss://${hostOnly}`;
+	return `ws://${hostOnly}:${port || 8432}`;
+}
+function generateSecurePinBrowser() {
+	if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+		const arr = /* @__PURE__ */ new Uint32Array(1);
+		window.crypto.getRandomValues(arr);
+		return String(1e3 + arr[0] % 9e3);
+	}
+	return String(Math.floor(1e3 + Math.random() * 9e3));
+}
+var ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function sanitizeRoomId(raw) {
+	return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 24);
+}
+function generateSecureRoomId(length = 8) {
+	const bytes = new Uint8Array(length);
+	if (typeof window !== "undefined" && window.crypto?.getRandomValues) window.crypto.getRandomValues(bytes);
+	else for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+	let out = "";
+	for (let i = 0; i < length; i++) out += ROOM_ALPHABET[bytes[i] & 31];
+	return out;
+}
+function isHostedHttpsBrowser() {
+	if (typeof window === "undefined") return false;
+	const isElectronEnv = Boolean(window.electronAPI) || /Electron/i.test(navigator.userAgent);
+	const isCapacitorEnv = Boolean(window.Capacitor?.isNativePlatform?.() || window.Capacitor);
+	if (isElectronEnv || isCapacitorEnv) return false;
+	return window.location.protocol === "https:" && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";
+}
 function safeStorageSet(key, value) {
 	try {
 		localStorage.setItem(key, value);
@@ -44708,8 +46028,16 @@ function App() {
 	const isMobile = currentPlatform === "android";
 	const [lanIp, setLanIp] = (0, import_react.useState)(() => {
 		if (typeof window !== "undefined") {
-			const urlHost = new URLSearchParams(window.location.search).get("host");
+			const params = new URLSearchParams(window.location.search);
+			const urlHost = params.get("host");
 			if (urlHost) return urlHost;
+			if (isHostedHttpsBrowser()) {
+				if (params.has("room")) {
+					safeStorageSet("clipsync_lan_ip", window.location.hostname);
+					safeStorageSet("clipsync_lan_port", String(window.location.port ? parseInt(window.location.port, 10) : 443));
+				}
+				return window.location.hostname;
+			}
 			const saved = localStorage.getItem("clipsync_lan_ip");
 			if (saved) return saved;
 			return window.location.hostname === "localhost" ? "127.0.0.1" : window.location.hostname;
@@ -44719,7 +46047,11 @@ function App() {
 	const [lanPort, setLanPort] = (0, import_react.useState)(() => {
 		if (typeof window !== "undefined") {
 			const urlPort = new URLSearchParams(window.location.search).get("port");
-			if (urlPort) return parseInt(urlPort, 10);
+			if (urlPort) {
+				const parsed = parseInt(urlPort, 10);
+				if (!isNaN(parsed) && !(isHostedHttpsBrowser() && parsed === 8432)) return parsed;
+			}
+			if (isHostedHttpsBrowser()) return window.location.port ? parseInt(window.location.port, 10) : 443;
 			const saved = localStorage.getItem("clipsync_lan_port");
 			if (saved) return parseInt(saved, 10);
 			if (window.location.port && window.location.port !== "3000") return parseInt(window.location.port, 10);
@@ -44735,8 +46067,57 @@ function App() {
 			}
 			const saved = localStorage.getItem("clipsync_pin");
 			if (saved) return saved;
+			if (isHostedHttpsBrowser()) {
+				const freshPin = generateSecurePinBrowser();
+				safeStorageSet("clipsync_pin", freshPin);
+				return freshPin;
+			}
 		}
 		return "4819";
+	});
+	const [e2eeKey, setE2eeKey] = (0, import_react.useState)(() => {
+		if (typeof window === "undefined") return "";
+		const urlKey = extractKeyFromCurrentWindow();
+		if (urlKey) {
+			safeStorageSet("clipsync_e2ee_key", urlKey);
+			return urlKey;
+		}
+		const saved = localStorage.getItem("clipsync_e2ee_key");
+		if (saved) return saved;
+		if (currentPlatform === "windows" && isWebCryptoAvailable()) try {
+			const fresh = generateE2eeKey();
+			safeStorageSet("clipsync_e2ee_key", fresh);
+			return fresh;
+		} catch {
+			return "";
+		}
+		return "";
+	});
+	const [e2eeEnabled, setE2eeEnabled] = (0, import_react.useState)(() => {
+		if (typeof window === "undefined") return false;
+		if (!isWebCryptoAvailable()) return false;
+		if (extractKeyFromCurrentWindow()) {
+			safeStorageSet("clipsync_e2ee_enabled", "true");
+			return true;
+		}
+		const savedPref = localStorage.getItem("clipsync_e2ee_enabled");
+		if (savedPref === "false") return false;
+		if (savedPref === "true") return true;
+		return currentPlatform === "windows";
+	});
+	const [remotePcTarget, setRemotePcTarget] = (0, import_react.useState)(() => {
+		if (typeof window === "undefined") return null;
+		try {
+			const raw = localStorage.getItem("clipsync_remote_target");
+			if (raw) {
+				const parsed = JSON.parse(raw);
+				if (parsed && typeof parsed.host === "string" && parsed.host.trim()) return {
+					host: parsed.host.trim(),
+					port: Number(parsed.port) || 8432
+				};
+			}
+		} catch {}
+		return null;
 	});
 	const [allIps, setAllIps] = (0, import_react.useState)([]);
 	const [needsPairing, setNeedsPairing] = (0, import_react.useState)(false);
@@ -44745,14 +46126,46 @@ function App() {
 		if (typeof window === "undefined") return false;
 		return Boolean(window.electronAPI) || /Electron/i.test(navigator.userAgent);
 	});
+	(0, import_react.useEffect)(() => {
+		if (typeof window === "undefined") return;
+		try {
+			const url = new URL(window.location.href);
+			let dirty = false;
+			if (url.searchParams.has("pin")) {
+				url.searchParams.delete("pin");
+				dirty = true;
+			}
+			if (url.searchParams.has("k")) {
+				url.searchParams.delete("k");
+				dirty = true;
+			}
+			if (url.hash && url.hash.includes("k=")) {
+				url.hash = "";
+				dirty = true;
+			}
+			if (dirty && window.history?.replaceState) window.history.replaceState({}, document.title, url.pathname + url.search);
+		} catch {}
+	}, []);
 	const [sessionId, setSessionId] = (0, import_react.useState)(() => {
 		if (typeof window !== "undefined") {
 			const roomParam = new URLSearchParams(window.location.search).get("room");
 			if (roomParam && roomParam.trim()) {
-				const r = roomParam.trim().toUpperCase();
-				safeStorageSet("clipsync_room", r);
-				return r;
+				const cleaned = sanitizeRoomId(roomParam);
+				if (cleaned) {
+					safeStorageSet("clipsync_room", cleaned);
+					return cleaned;
+				}
 			}
+			const savedRoom = sanitizeRoomId(localStorage.getItem("clipsync_room") || "");
+			if (isHostedHttpsBrowser()) {
+				if (savedRoom && savedRoom !== "DEFAULT") return savedRoom;
+				const freshRoom = generateSecureRoomId();
+				safeStorageSet("clipsync_room", freshRoom);
+				return freshRoom;
+			}
+			const savedIp = (localStorage.getItem("clipsync_lan_ip") || "").trim();
+			const savedRemote = localStorage.getItem("clipsync_remote_target") || "";
+			if (savedRoom && savedRoom !== "DEFAULT" && (/^(https|wss):\/\//i.test(savedIp) || /https?:\/\/|wss?:\/\//i.test(savedRemote))) return savedRoom;
 		}
 		return "DEFAULT";
 	});
@@ -44792,6 +46205,11 @@ function App() {
 	const [isLanModalOpen, setIsLanModalOpen] = (0, import_react.useState)(false);
 	const [isScannerOpen, setIsScannerOpen] = (0, import_react.useState)(false);
 	const [isPermissionsOpen, setIsPermissionsOpen] = (0, import_react.useState)(false);
+	const [isPrivacyOpen, setIsPrivacyOpen] = (0, import_react.useState)(false);
+	const [appVersion, setAppVersion] = (0, import_react.useState)(() => getBuildAppVersion());
+	const [skippedVersion, setSkippedVersionState] = (0, import_react.useState)(() => getSkippedVersion());
+	const [availableUpdate, setAvailableUpdate] = (0, import_react.useState)(null);
+	const [isUpdateModalOpen, setIsUpdateModalOpen] = (0, import_react.useState)(false);
 	const [isPinModalOpen, setIsPinModalOpen] = (0, import_react.useState)(false);
 	const [pinErrorMessage, setPinErrorMessage] = (0, import_react.useState)(null);
 	const [isTroubleshootOpen, setIsTroubleshootOpen] = (0, import_react.useState)(false);
@@ -44807,6 +46225,52 @@ function App() {
 	const reconnectTimeoutRef = (0, import_react.useRef)(null);
 	const lastPongRef = (0, import_react.useRef)(Date.now());
 	const typingTimerRef = (0, import_react.useRef)(null);
+	const suppressReconnectRef = (0, import_react.useRef)(false);
+	const decryptWarnedRef = (0, import_react.useRef)(false);
+	const e2eeKeyRef = (0, import_react.useRef)(e2eeKey);
+	const e2eeEnabledRef = (0, import_react.useRef)(e2eeEnabled);
+	const remotePcTargetRef = (0, import_react.useRef)(remotePcTarget);
+	(0, import_react.useEffect)(() => {
+		e2eeKeyRef.current = e2eeKey;
+		decryptWarnedRef.current = false;
+	}, [e2eeKey]);
+	(0, import_react.useEffect)(() => {
+		e2eeEnabledRef.current = e2eeEnabled;
+	}, [e2eeEnabled]);
+	(0, import_react.useEffect)(() => {
+		remotePcTargetRef.current = remotePcTarget;
+	}, [remotePcTarget]);
+	const isE2eeActive = Boolean(e2eeEnabled && e2eeKey.trim() && isWebCryptoAvailable());
+	const encryptForWire = (0, import_react.useCallback)(async (plaintext) => {
+		if (!plaintext) return "";
+		if (!e2eeEnabledRef.current || !e2eeKeyRef.current.trim() || !isWebCryptoAvailable()) return plaintext;
+		return encryptText(plaintext, e2eeKeyRef.current);
+	}, []);
+	const decryptHistoryList = (0, import_react.useCallback)(async (items) => {
+		const secret = e2eeKeyRef.current;
+		let hadUndecryptable = false;
+		const decrypted = [];
+		const seen = /* @__PURE__ */ new Set();
+		for (const item of items) {
+			if (!item || typeof item.content !== "string") continue;
+			const res = await decryptText(item.content, secret);
+			if (!res.ok) {
+				hadUndecryptable = true;
+				continue;
+			}
+			const clean = res.text.trim();
+			if (!clean || seen.has(clean)) continue;
+			seen.add(clean);
+			decrypted.push({
+				...item,
+				content: res.text
+			});
+		}
+		return {
+			clips: decrypted,
+			hadUndecryptable
+		};
+	}, []);
 	const showToast = (0, import_react.useCallback)((message, type = "info") => {
 		setStatusToast({
 			message,
@@ -44857,14 +46321,23 @@ function App() {
 			const unsubCount = electronAPI.onClientCount?.((count) => {
 				if (typeof count === "number") {}
 			});
-			const unsubMsg = electronAPI.onLanMessage((data) => {
+			const unsubMsg = electronAPI.onLanMessage(async (data) => {
+				if (remotePcTargetRef.current) return;
 				if (data.type === "text:update") {
 					if (data.senderDeviceId && data.senderDeviceId === deviceId) return;
+					const res = await decryptText(String(data.content || ""), e2eeKeyRef.current);
+					if (!res.ok) {
+						if (!decryptWarnedRef.current) {
+							decryptWarnedRef.current = true;
+							showToast("Encrypted update — check E2EE key in Setup", "info");
+						}
+						return;
+					}
 					setNote((prev) => {
 						if (data.rev && prev.rev && data.rev < prev.rev) return prev;
 						return {
 							...prev,
-							content: data.content,
+							content: res.text,
 							rev: data.rev || (prev.rev || 0) + 1,
 							updatedAt: Date.now(),
 							updatedBy: data.deviceName || "Android"
@@ -44873,7 +46346,10 @@ function App() {
 					playSyncChime(soundEnabled);
 					triggerHaptic();
 				} else if (data.type === "history:update") {
-					if (Array.isArray(data.history)) setHistory(data.history);
+					if (Array.isArray(data.history)) {
+						const { clips } = await decryptHistoryList(data.history);
+						setHistory(clips);
+					}
 				} else if (data.type === "ping:notify") {
 					playPingChime(soundEnabled);
 					setBuzzNotification("Connected phone buzzed!");
@@ -44891,7 +46367,8 @@ function App() {
 	}, [
 		soundEnabled,
 		showToast,
-		deviceId
+		deviceId,
+		decryptHistoryList
 	]);
 	(0, import_react.useEffect)(() => {
 		const handleResume = () => {
@@ -44926,14 +46403,18 @@ function App() {
 				return;
 			}
 			setNeedsPairing(false);
+			const isJoiningRemotePc = Boolean(remotePcTarget && remotePcTarget.host);
 			let wsUrl = "";
-			if (isElectron) wsUrl = `ws://127.0.0.1:${targetPort || 8432}`;
-			else if (window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") wsUrl = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
-			else wsUrl = `ws://${targetHost && targetHost !== "127.0.0.1" && targetHost !== "localhost" ? targetHost : "127.0.0.1"}:${targetPort}`;
+			if (isJoiningRemotePc && remotePcTarget) wsUrl = buildWebSocketUrl(remotePcTarget.host, remotePcTarget.port);
+			else if (isElectron) wsUrl = `ws://127.0.0.1:${targetPort || 8432}`;
+			else if (window.location.hostname && window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1") {
+				if (/^(https|wss):\/\//i.test(targetHost) && !targetHost.startsWith(window.location.origin)) wsUrl = buildWebSocketUrl(targetHost, targetPort || 443);
+				else wsUrl = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}`;
+			} else wsUrl = buildWebSocketUrl(targetHost || "127.0.0.1", targetPort);
 			try {
 				const ws = new WebSocket(wsUrl);
 				wsRef.current = ws;
-				ws.onopen = () => {
+				ws.onopen = async () => {
 					if (!isMounted) return;
 					setIsConnected(true);
 					setNeedsPairing(false);
@@ -44943,18 +46424,31 @@ function App() {
 					let localNoteToMerge = void 0;
 					try {
 						const rawHist = localStorage.getItem("clipsync_history");
-						if (rawHist) localHistoryToMerge = JSON.parse(rawHist);
+						if (rawHist) {
+							const parsedHist = JSON.parse(rawHist);
+							if (Array.isArray(parsedHist)) localHistoryToMerge = await Promise.all(parsedHist.map(async (clip) => ({
+								...clip,
+								content: await encryptForWire(clip.content || "")
+							})));
+						}
 						const rawNote = localStorage.getItem("clipsync_note");
-						if (rawNote) localNoteToMerge = JSON.parse(rawNote);
+						if (rawNote) {
+							const parsedNote = JSON.parse(rawNote);
+							if (parsedNote && typeof parsedNote.content === "string") localNoteToMerge = {
+								...parsedNote,
+								content: await encryptForWire(parsedNote.content)
+							};
+						}
 					} catch {}
+					if (ws.readyState !== WebSocket.OPEN) return;
 					ws.send(JSON.stringify({
 						type: "join",
-						sessionId: "DEFAULT",
+						sessionId,
 						pin,
 						deviceId,
 						deviceName: deviceInfo.name,
 						deviceType: currentPlatform === "android" ? "mobile" : "desktop",
-						isDesktop: currentPlatform === "windows",
+						isDesktop: currentPlatform === "windows" && !isJoiningRemotePc,
 						note: localNoteToMerge,
 						history: localHistoryToMerge
 					}));
@@ -44972,7 +46466,7 @@ function App() {
 						}
 					}, 1e4);
 				};
-				ws.onmessage = (event) => {
+				ws.onmessage = async (event) => {
 					try {
 						const msg = JSON.parse(event.data);
 						if (msg.type === "pong") {
@@ -44980,29 +46474,48 @@ function App() {
 							return;
 						}
 						if (msg.type === "auth:error") {
+							suppressReconnectRef.current = true;
 							setPinErrorMessage(msg.message || "Incorrect PIN");
-							setIsPinModalOpen(true);
 							setIsConnected(false);
+							if (msg.kicked) showToast("Disconnected by host", "info");
+							setIsPinModalOpen(true);
 							return;
 						}
 						if (msg.type === "sync") {
+							suppressReconnectRef.current = false;
 							if (msg.pin) {
 								setPin(msg.pin);
 								safeStorageSet("clipsync_pin", msg.pin);
 							}
+							let missingKey = false;
 							if (msg.note && typeof msg.note.content === "string") {
-								setNote(msg.note);
-								lastSavedContentRef.current = msg.note.content;
+								const decNote = await decryptText(msg.note.content, e2eeKeyRef.current);
+								if (decNote.ok) {
+									setNote({
+										...msg.note,
+										content: decNote.text
+									});
+									lastSavedContentRef.current = decNote.text;
+									if (decNote.wasEncrypted && !e2eeEnabledRef.current) {
+										setE2eeEnabled(true);
+										safeStorageSet("clipsync_e2ee_enabled", "true");
+									}
+								} else missingKey = true;
 							}
 							if (msg.history && Array.isArray(msg.history)) {
-								setHistory(msg.history);
-								safeStorageSet("clipsync_history", JSON.stringify(msg.history));
+								const { clips, hadUndecryptable } = await decryptHistoryList(msg.history);
+								if (hadUndecryptable) missingKey = true;
+								if (!hadUndecryptable || clips.length > 0 || msg.history.length === 0) {
+									setHistory(clips);
+									safeStorageSet("clipsync_history", JSON.stringify(clips));
+								}
 							}
 							if (msg.clients && Array.isArray(msg.clients)) {
 								const remoteOnly = msg.clients.filter((c) => c.deviceId !== deviceId);
 								setConnectedDevices(remoteOnly);
 							}
-							if (currentPlatform === "android") showToast("Synced with PC", "success");
+							if (missingKey) showToast("Encrypted session — scan QR or enter E2EE key in Setup", "info");
+							else if (currentPlatform === "android" || isJoiningRemotePc) showToast(isJoiningRemotePc ? "Synced with remote PC" : "Synced with PC", "success");
 						} else if (msg.type === "pin:updated") {
 							if (msg.pin) {
 								setPin(msg.pin);
@@ -45011,17 +46524,25 @@ function App() {
 							}
 						} else if (msg.type === "text:update") {
 							if (msg.senderDeviceId && msg.senderDeviceId === deviceId) return;
+							const dec = await decryptText(String(msg.content || ""), e2eeKeyRef.current);
+							if (!dec.ok) {
+								if (!decryptWarnedRef.current) {
+									decryptWarnedRef.current = true;
+									showToast("Encrypted note — enter E2EE key in Setup", "info");
+								}
+								return;
+							}
 							setNote((prev) => {
 								if (msg.rev && prev.rev && msg.rev < prev.rev) return prev;
 								return {
 									...prev,
-									content: msg.content,
+									content: dec.text,
 									rev: msg.rev || (prev.rev || 0) + 1,
 									updatedAt: msg.updatedAt || Date.now(),
 									updatedBy: msg.updatedBy || "Remote Device"
 								};
 							});
-							lastSavedContentRef.current = msg.content;
+							lastSavedContentRef.current = dec.text;
 							setRemoteTypingDevice(msg.updatedBy || "Remote Device");
 							if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
 							typingTimerRef.current = setTimeout(() => setRemoteTypingDevice(null), 1200);
@@ -45034,9 +46555,21 @@ function App() {
 							updatedAt: msg.updatedAt || Date.now()
 						}));
 						else if (msg.type === "history:update") {
-							if (Array.isArray(msg.history)) setHistory(msg.history);
+							if (Array.isArray(msg.history)) {
+								const { clips, hadUndecryptable } = await decryptHistoryList(msg.history);
+								if (!hadUndecryptable || clips.length > 0 || msg.history.length === 0) setHistory(clips);
+							}
 						} else if (msg.type === "history:add") {
-							if (msg.clip) setHistory((prev) => [msg.clip, ...prev.filter((c) => c.id !== msg.clip.id)].slice(0, 50));
+							if (msg.clip && typeof msg.clip.content === "string") {
+								const dec = await decryptText(msg.clip.content, e2eeKeyRef.current);
+								if (dec.ok) {
+									const cleanClip = {
+										...msg.clip,
+										content: dec.text
+									};
+									setHistory((prev) => [cleanClip, ...prev.filter((c) => c.id !== cleanClip.id && c.content.trim() !== dec.text.trim())].slice(0, 50));
+								}
+							}
 						} else if (msg.type === "presence") {
 							if (msg.clients && Array.isArray(msg.clients)) setConnectedDevices(msg.clients.filter((c) => c.deviceId !== deviceId));
 							if (msg.event === "joined" && msg.deviceName && msg.deviceName !== deviceInfo.name) {
@@ -45058,6 +46591,7 @@ function App() {
 					if (!isMounted) return;
 					setIsConnected(false);
 					if (heartbeatInterval) clearInterval(heartbeatInterval);
+					if (suppressReconnectRef.current) return;
 					reconnectTimeoutRef.current = setTimeout(() => {
 						connectWs();
 					}, 3e3);
@@ -45086,53 +46620,38 @@ function App() {
 		lanIp,
 		lanPort,
 		isMobile,
-		pin
+		pin,
+		remotePcTarget,
+		isElectron,
+		encryptForWire,
+		decryptHistoryList,
+		showToast
 	]);
 	const handleTextChange = (newContent) => {
 		const nextRev = (note.rev || 0) + 1;
+		const now = Date.now();
 		setNote((prev) => ({
 			...prev,
 			content: newContent,
 			rev: nextRev,
-			updatedAt: Date.now(),
+			updatedAt: now,
 			updatedBy: deviceInfo.name
 		}));
-		const payload = {
-			type: "text:update",
-			sessionId,
-			content: newContent,
-			rev: nextRev,
-			deviceId,
-			deviceName: deviceInfo.name,
-			updatedAt: Date.now()
-		};
-		if (window.electronAPI?.broadcast) window.electronAPI.broadcast(payload);
 		if (textDebounceRef.current) clearTimeout(textDebounceRef.current);
-		textDebounceRef.current = setTimeout(() => {
+		textDebounceRef.current = setTimeout(async () => {
+			const wireContent = await encryptForWire(newContent);
+			const payload = {
+				type: "text:update",
+				sessionId,
+				content: wireContent,
+				rev: nextRev,
+				deviceId,
+				deviceName: deviceInfo.name,
+				updatedAt: now
+			};
+			if (!remotePcTargetRef.current && window.electronAPI?.broadcast) window.electronAPI.broadcast(payload);
 			if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify(payload));
 		}, 50);
-		if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
-		autoSaveTimerRef.current = setTimeout(() => {
-			const trimmed = newContent.trim();
-			if (trimmed.length > 0 && trimmed !== lastSavedContentRef.current.trim()) {
-				lastSavedContentRef.current = trimmed;
-				const newClip = {
-					id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-					content: trimmed,
-					timestamp: Date.now(),
-					device: deviceInfo.name,
-					deviceType: currentPlatform === "android" ? "mobile" : "desktop"
-				};
-				setHistory((prev) => {
-					return [newClip, ...prev.filter((c) => c.content !== trimmed)].slice(0, 50);
-				});
-				if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
-					type: "history:add",
-					sessionId,
-					clip: newClip
-				}));
-			}
-		}, 3e3);
 	};
 	const handleColorChange = (newColor) => {
 		setNote((prev) => ({
@@ -45168,11 +46687,16 @@ function App() {
 			deviceType: currentPlatform === "android" ? "mobile" : "desktop"
 		};
 		setHistory((prev) => [newClip, ...prev.filter((c) => c.content !== trimmed)].slice(0, 50));
-		if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
-			type: "history:add",
-			sessionId,
-			clip: newClip
-		}));
+		encryptForWire(trimmed).then((wireContent) => {
+			if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
+				type: "history:add",
+				sessionId,
+				clip: {
+					...newClip,
+					content: wireContent
+				}
+			}));
+		});
 		showToast("Saved to history", "success");
 	};
 	const handleRestoreClip = (content) => {
@@ -45186,12 +46710,15 @@ function App() {
 			safeStorageSet("clipsync_history", JSON.stringify(updated));
 			return updated;
 		});
-		if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
-			type: "clip:delete",
-			sessionId,
-			clipId,
-			clipContent
-		}));
+		if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+			const shouldSendContent = !e2eeEnabledRef.current || isEncryptedPayload(clipContent);
+			wsRef.current.send(JSON.stringify({
+				type: "clip:delete",
+				sessionId,
+				clipId,
+				...shouldSendContent && clipContent ? { clipContent } : {}
+			}));
+		}
 	};
 	const handleClearHistory = () => {
 		setHistory([]);
@@ -45231,7 +46758,7 @@ function App() {
 		lastSavedContentRef.current = "";
 		if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
 			type: "text:update",
-			sessionId: "DEFAULT",
+			sessionId,
 			content: "",
 			rev: freshNote.rev,
 			deviceId,
@@ -45241,6 +46768,7 @@ function App() {
 	};
 	const handlePinSubmit = (enteredPin) => {
 		const clean = enteredPin.trim();
+		suppressReconnectRef.current = false;
 		setPin(clean);
 		safeStorageSet("clipsync_pin", clean);
 		setIsPinModalOpen(false);
@@ -45249,7 +46777,7 @@ function App() {
 		showToast("Pairing with PIN...", "info");
 	};
 	const handleRegeneratePin = async () => {
-		if (window.electronAPI?.regeneratePin) {
+		if (!remotePcTarget && window.electronAPI?.regeneratePin) {
 			const newPin = await window.electronAPI.regeneratePin();
 			if (newPin) {
 				setPin(newPin);
@@ -45257,7 +46785,7 @@ function App() {
 				showToast(`New PIN: ${newPin}`, "success");
 			}
 		} else {
-			const newPin = String(Math.floor(1e3 + Math.random() * 9e3));
+			const newPin = generateSecurePinBrowser();
 			setPin(newPin);
 			safeStorageSet("clipsync_pin", newPin);
 			if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
@@ -45268,33 +46796,214 @@ function App() {
 			showToast(`New PIN: ${newPin}`, "success");
 		}
 	};
+	const handleToggleE2ee = () => {
+		if (!isWebCryptoAvailable()) {
+			showToast("E2EE requires HTTPS or native app", "info");
+			return;
+		}
+		const next = !e2eeEnabled;
+		if (next && !e2eeKey.trim()) try {
+			const fresh = generateE2eeKey();
+			setE2eeKey(fresh);
+			safeStorageSet("clipsync_e2ee_key", fresh);
+		} catch {
+			return;
+		}
+		setE2eeEnabled(next);
+		safeStorageSet("clipsync_e2ee_enabled", String(next));
+		showToast(next ? "End-to-end encryption ON" : "End-to-end encryption OFF", "info");
+	};
+	const handleRegenerateE2eeKey = () => {
+		if (!isWebCryptoAvailable()) return;
+		try {
+			const fresh = generateE2eeKey();
+			setE2eeKey(fresh);
+			safeStorageSet("clipsync_e2ee_key", fresh);
+			setE2eeEnabled(true);
+			safeStorageSet("clipsync_e2ee_enabled", "true");
+			showToast("New E2EE key — re-scan QR on paired devices", "success");
+		} catch {}
+	};
+	const handleKickDevice = async (targetDeviceId, deviceName) => {
+		if (!remotePcTarget && window.electronAPI?.kickDevice) await window.electronAPI.kickDevice(targetDeviceId);
+		else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
+			type: "device:kick",
+			targetDeviceId
+		}));
+		setConnectedDevices((prev) => prev.filter((d) => d.deviceId !== targetDeviceId));
+		showToast(`Disconnected ${deviceName || "device"}`, "info");
+	};
+	const handleRegenerateRoom = () => {
+		const freshRoom = generateSecureRoomId();
+		const freshPin = generateSecurePinBrowser();
+		suppressReconnectRef.current = false;
+		setRemotePcTarget(null);
+		try {
+			localStorage.removeItem("clipsync_remote_target");
+		} catch {}
+		if (isHostedHttpsBrowser()) {
+			const hostedPort = window.location.port ? parseInt(window.location.port, 10) : 443;
+			setLanIp(window.location.hostname);
+			safeStorageSet("clipsync_lan_ip", window.location.hostname);
+			setLanPort(hostedPort);
+			safeStorageSet("clipsync_lan_port", String(hostedPort));
+		}
+		setSessionId(freshRoom);
+		safeStorageSet("clipsync_room", freshRoom);
+		setPin(freshPin);
+		safeStorageSet("clipsync_pin", freshPin);
+		if (isWebCryptoAvailable()) try {
+			const freshKey = generateE2eeKey();
+			setE2eeKey(freshKey);
+			safeStorageSet("clipsync_e2ee_key", freshKey);
+			setE2eeEnabled(true);
+			safeStorageSet("clipsync_e2ee_enabled", "true");
+		} catch {}
+		if (typeof window !== "undefined" && window.history?.replaceState) try {
+			const url = new URL(window.location.href);
+			url.searchParams.delete("room");
+			window.history.replaceState({}, document.title, url.pathname + url.search);
+		} catch {}
+		setConnectedDevices([]);
+		setWsRetryTrigger((prev) => prev + 1);
+		showToast(`New room: ${freshRoom}`, "success");
+	};
+	const handleJoinRemotePc = (targetAddress, targetPin, targetKey, targetRoom) => {
+		const cleanAddr = targetAddress.trim();
+		if (!cleanAddr) return;
+		let host = cleanAddr;
+		let port = 8432;
+		let resolvedPin = (targetPin || "").trim();
+		let resolvedKey = typeof targetKey === "string" ? targetKey.trim() : "";
+		let resolvedRoom = typeof targetRoom === "string" ? sanitizeRoomId(targetRoom) : "";
+		if (/^(https?|wss?):\/\//i.test(cleanAddr)) try {
+			const httpLike = cleanAddr.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+			const u = new URL(httpLike);
+			const isSecure = u.protocol === "https:";
+			host = `${u.protocol}//${u.host}`;
+			port = u.port ? parseInt(u.port, 10) : isSecure ? 443 : 80;
+			const urlRoom = sanitizeRoomId(u.searchParams.get("room") || "");
+			const urlPin = (u.searchParams.get("pin") || "").trim();
+			const urlKey = extractKeyFromUrl(cleanAddr);
+			if (!resolvedRoom && urlRoom) resolvedRoom = urlRoom;
+			if (!resolvedPin && urlPin) resolvedPin = urlPin;
+			if (!resolvedKey && urlKey) resolvedKey = urlKey;
+		} catch {}
+		else if (cleanAddr.includes(":")) {
+			const [h, p] = cleanAddr.split(":");
+			host = h.trim();
+			const parsedPort = parseInt(p.trim(), 10);
+			if (!isNaN(parsedPort)) port = parsedPort;
+		}
+		const nextTarget = {
+			host,
+			port
+		};
+		suppressReconnectRef.current = false;
+		setRemotePcTarget(nextTarget);
+		safeStorageSet("clipsync_remote_target", JSON.stringify(nextTarget));
+		if (resolvedRoom) {
+			setSessionId(resolvedRoom);
+			safeStorageSet("clipsync_room", resolvedRoom);
+		}
+		if (resolvedPin) {
+			setPin(resolvedPin);
+			safeStorageSet("clipsync_pin", resolvedPin);
+		}
+		if (resolvedKey) {
+			setE2eeKey(resolvedKey);
+			safeStorageSet("clipsync_e2ee_key", resolvedKey);
+			if (isWebCryptoAvailable()) {
+				setE2eeEnabled(true);
+				safeStorageSet("clipsync_e2ee_enabled", "true");
+			}
+		}
+		setWsRetryTrigger((prev) => prev + 1);
+		showToast(`Joining ${resolvedRoom ? `room ${resolvedRoom}` : host}...`, "info");
+	};
+	const handleReturnToLocalHost = async () => {
+		suppressReconnectRef.current = false;
+		setRemotePcTarget(null);
+		try {
+			localStorage.removeItem("clipsync_remote_target");
+		} catch {}
+		if (window.electronAPI?.getLocalInfo) {
+			setSessionId("DEFAULT");
+			safeStorageSet("clipsync_room", "DEFAULT");
+			try {
+				const info = await window.electronAPI.getLocalInfo();
+				if (info?.pin) {
+					setPin(info.pin);
+					safeStorageSet("clipsync_pin", info.pin);
+				}
+				if (info?.port) {
+					setLanPort(info.port);
+					safeStorageSet("clipsync_lan_port", String(info.port));
+				}
+			} catch {}
+		} else if (isHostedHttpsBrowser()) {
+			const hostedPort = window.location.port ? parseInt(window.location.port, 10) : 443;
+			setLanIp(window.location.hostname);
+			safeStorageSet("clipsync_lan_ip", window.location.hostname);
+			setLanPort(hostedPort);
+			safeStorageSet("clipsync_lan_port", String(hostedPort));
+			if (sessionId === "DEFAULT") {
+				const freshRoom = generateSecureRoomId();
+				setSessionId(freshRoom);
+				safeStorageSet("clipsync_room", freshRoom);
+			}
+		}
+		setWsRetryTrigger((prev) => prev + 1);
+		showToast("Switched back to Host", "success");
+	};
 	const handleQrScanSuccess = (scannedText) => {
 		try {
-			if (scannedText.startsWith("http://") || scannedText.startsWith("https://")) {
-				const url = new URL(scannedText);
-				const host = url.searchParams.get("host") || url.hostname;
-				const port = url.searchParams.get("port") || url.port;
-				const room = url.searchParams.get("room");
-				const scannedPin = url.searchParams.get("pin");
+			const trimmed = scannedText.trim();
+			if (/^(https?|wss?):\/\//i.test(trimmed)) {
+				const httpLike = trimmed.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+				const url = new URL(httpLike);
+				const isHttps = url.protocol === "https:";
+				const explicitHost = (url.searchParams.get("host") || "").trim();
+				const explicitPort = (url.searchParams.get("port") || "").trim();
+				const host = isHttps ? /^https?:\/\//i.test(explicitHost) ? explicitHost : url.origin : explicitHost || url.hostname;
+				const portStr = isHttps ? url.port || (explicitPort && explicitPort !== "8432" ? explicitPort : "443") : explicitPort || url.port || "8432";
+				const room = sanitizeRoomId(url.searchParams.get("room") || "");
+				const scannedPin = (url.searchParams.get("pin") || "").trim();
+				const scannedKey = extractKeyFromUrl(trimmed);
+				if (isElectron) {
+					handleJoinRemotePc(trimmed, scannedPin, scannedKey || void 0, room || void 0);
+					return;
+				}
 				if (host) {
 					setLanIp(host);
 					safeStorageSet("clipsync_lan_ip", host);
 				}
-				if (port) {
-					const p = parseInt(port, 10);
-					setLanPort(p);
-					safeStorageSet("clipsync_lan_port", p.toString());
+				const parsedPort = parseInt(portStr, 10);
+				if (!isNaN(parsedPort)) {
+					setLanPort(parsedPort);
+					safeStorageSet("clipsync_lan_port", parsedPort.toString());
 				}
 				if (room) {
-					setSessionId(room.toUpperCase());
-					safeStorageSet("clipsync_room", room.toUpperCase());
+					setSessionId(room);
+					safeStorageSet("clipsync_room", room);
+				} else if (!isHttps) {
+					setSessionId("DEFAULT");
+					safeStorageSet("clipsync_room", "DEFAULT");
 				}
 				if (scannedPin) {
-					setPin(scannedPin.trim());
-					safeStorageSet("clipsync_pin", scannedPin.trim());
+					setPin(scannedPin);
+					safeStorageSet("clipsync_pin", scannedPin);
 				}
-			} else if (scannedText.includes(":")) {
-				const [ip, portStr] = scannedText.split(":");
+				if (scannedKey) {
+					setE2eeKey(scannedKey);
+					safeStorageSet("clipsync_e2ee_key", scannedKey);
+					if (isWebCryptoAvailable()) {
+						setE2eeEnabled(true);
+						safeStorageSet("clipsync_e2ee_enabled", "true");
+					}
+				}
+			} else if (trimmed.includes(":")) {
+				const [ip, portStr] = trimmed.split(":");
 				if (ip) {
 					setLanIp(ip.trim());
 					safeStorageSet("clipsync_lan_ip", ip.trim());
@@ -45307,17 +47016,66 @@ function App() {
 					}
 				}
 			} else {
-				setSessionId(scannedText.toUpperCase());
-				safeStorageSet("clipsync_room", scannedText.toUpperCase());
+				setLanIp(trimmed);
+				safeStorageSet("clipsync_lan_ip", trimmed);
 			}
+			suppressReconnectRef.current = false;
 			setNeedsPairing(false);
 			setWsRetryTrigger((prev) => prev + 1);
-			showToast("Connecting to PC...", "success");
+			showToast("Connecting securely...", "success");
 		} catch (e) {
 			console.error(e);
 			showToast("Pairing info saved", "success");
 		}
 	};
+	(0, import_react.useEffect)(() => {
+		const api = window.electronAPI;
+		if (api?.getAppVersion) api.getAppVersion().then((v) => {
+			if (typeof v === "string" && v.trim()) setAppVersion(v.trim().replace(/^v/i, ""));
+		}).catch(() => {});
+	}, []);
+	(0, import_react.useEffect)(() => {
+		const isCapacitorEnv = typeof window !== "undefined" && Boolean(window.Capacitor?.isNativePlatform?.() || window.Capacitor);
+		if (!isElectron && !isCapacitorEnv) return;
+		if (!getConfiguredGitHubRepo()) return;
+		let cancelled = false;
+		const timer = setTimeout(async () => {
+			const result = await checkForGitHubUpdate(currentPlatform, void 0, appVersion);
+			if (cancelled) return;
+			if (result.status === "update-available" && !result.release.isSkipped) {
+				setAvailableUpdate(result.release);
+				setIsUpdateModalOpen(true);
+			}
+		}, 3200);
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	}, [
+		currentPlatform,
+		isElectron,
+		appVersion
+	]);
+	const handleCheckForUpdates = (0, import_react.useCallback)(async (repoOverride) => {
+		const result = await checkForGitHubUpdate(currentPlatform, repoOverride, appVersion);
+		if (result.status === "update-available") {
+			setAvailableUpdate(result.release);
+			setIsUpdateModalOpen(true);
+		}
+		return result;
+	}, [currentPlatform, appVersion]);
+	const handleSkipUpdate = (0, import_react.useCallback)((version) => {
+		setSkippedVersion(version);
+		setSkippedVersionState(version);
+		setIsUpdateModalOpen(false);
+		showToast(`Skipped v${version} — check Setup anytime`, "info");
+	}, [showToast]);
+	const handleInstallUpdate = (0, import_react.useCallback)((release) => {
+		clearSkippedVersion();
+		setSkippedVersionState("");
+		if (isElectron && window.electronAPI?.openExternal) window.electronAPI.openExternal(release.downloadUrl);
+		showToast(`Downloading v${release.latestVersion}...`, "success");
+	}, [isElectron, showToast]);
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "h-screen w-screen overflow-hidden flex flex-col font-sans select-none bg-[#1c1815] text-neutral-100",
 		children: [
@@ -45408,8 +47166,19 @@ function App() {
 					showToast(`PC IP switched to ${ip}`, "info");
 				},
 				onRegeneratePin: handleRegeneratePin,
+				onRegenerateRoom: isHostedHttpsBrowser() ? handleRegenerateRoom : void 0,
+				isHostedWeb: isHostedHttpsBrowser(),
 				onOpenTroubleshoot: () => setIsTroubleshootOpen(true),
-				connectedClients: connectedDevices.length
+				connectedClients: connectedDevices.length,
+				connectedDeviceList: connectedDevices,
+				onKickDevice: handleKickDevice,
+				e2eeEnabled: isE2eeActive,
+				e2eeKey,
+				onToggleE2ee: handleToggleE2ee,
+				onRegenerateE2eeKey: handleRegenerateE2eeKey,
+				remotePcTarget,
+				onJoinRemotePc: handleJoinRemotePc,
+				onReturnToLocalHost: handleReturnToLocalHost
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(QrScannerModal, {
 				isOpen: isScannerOpen,
@@ -45427,10 +47196,18 @@ function App() {
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(TroubleshootModal, {
 				isOpen: isTroubleshootOpen,
 				onClose: () => setIsTroubleshootOpen(false),
-				lanIp,
-				lanPort,
+				lanIp: remotePcTarget ? remotePcTarget.host : lanIp,
+				lanPort: remotePcTarget ? remotePcTarget.port : lanPort,
 				pin,
-				onUpdateTarget: (newIp, newPort, newPin) => {
+				e2eeKey,
+				e2eeEnabled: isE2eeActive,
+				onUpdateTarget: (newIp, newPort, newPin, newKey) => {
+					suppressReconnectRef.current = false;
+					if (currentPlatform === "windows" && isElectron && newIp !== lanIp && newIp !== "127.0.0.1") {
+						const hasScheme = /^(https?|wss?):\/\//i.test(newIp);
+						handleJoinRemotePc(hasScheme ? newIp : `${newIp}:${newPort}`, newPin, newKey);
+						return;
+					}
 					setLanIp(newIp);
 					safeStorageSet("clipsync_lan_ip", newIp);
 					setLanPort(newPort);
@@ -45439,13 +47216,39 @@ function App() {
 						setPin(newPin);
 						safeStorageSet("clipsync_pin", newPin);
 					}
+					if (typeof newKey === "string") {
+						const cleanKey = newKey.trim();
+						setE2eeKey(cleanKey);
+						safeStorageSet("clipsync_e2ee_key", cleanKey);
+						const enable = Boolean(cleanKey && isWebCryptoAvailable());
+						setE2eeEnabled(enable);
+						safeStorageSet("clipsync_e2ee_enabled", String(enable));
+					}
 					setWsRetryTrigger((prev) => prev + 1);
 					showToast("Network settings updated", "success");
-				}
+				},
+				onOpenPrivacy: () => setIsPrivacyOpen(true),
+				appVersion,
+				skippedVersion,
+				onCheckForUpdates: handleCheckForUpdates
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PermissionsModal, {
 				isOpen: isPermissionsOpen,
-				onClose: () => setIsPermissionsOpen(false)
+				onClose: () => setIsPermissionsOpen(false),
+				onOpenPrivacy: () => setIsPrivacyOpen(true)
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PrivacyPolicyModal, {
+				isOpen: isPrivacyOpen,
+				onClose: () => setIsPrivacyOpen(false)
+			}),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UpdateModal, {
+				isOpen: isUpdateModalOpen,
+				release: availableUpdate,
+				platform: currentPlatform,
+				isElectron,
+				onClose: () => setIsUpdateModalOpen(false),
+				onSkipVersion: handleSkipUpdate,
+				onDownloadStart: handleInstallUpdate
 			})
 		]
 	});

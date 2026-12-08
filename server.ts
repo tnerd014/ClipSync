@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import crypto from 'crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -32,32 +33,122 @@ interface ClientMeta {
   deviceId: string;
   deviceName: string;
   deviceType: 'desktop' | 'mobile' | 'tablet';
+  isHost: boolean;
   isTyping?: boolean;
 }
 
 interface SessionData {
   pin: string;
+  hostDeviceId: string | null;
   note: NoteState & { isDefault?: boolean };
   history: ClipItem[];
   deletedIds: Set<string>;
   deletedContents: Set<string>;
   lastClearedAt: number;
+  lastActivity: number;
+}
+
+interface RateLimitEntry {
+  failedCount: number;
+  lockedUntil: number;
+  lastAttempt: number;
+}
+
+const MAX_PIN_ATTEMPTS = 5;
+const PIN_LOCKOUT_MS = 2 * 60 * 1000; // 2 minutes
+const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const MAX_SESSIONS = 1000;
+
+function normalizeSessionId(raw: unknown): string {
+  if (typeof raw !== 'string') return 'DEFAULT';
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+  return cleaned || 'DEFAULT';
 }
 
 // In-memory sessions store
 const sessions = new Map<string, SessionData>();
 const clients = new Map<WebSocket, ClientMeta>();
+const pinRateLimits = new Map<string, RateLimitEntry>();
 
 function generatePin(): string {
-  return String(Math.floor(1000 + Math.random() * 9000));
+  return String(crypto.randomInt(1000, 10000));
+}
+
+function timingSafePinEqual(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided.trim(), 'utf8');
+  const b = Buffer.from(expected.trim(), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isStrictLoopback(req: http.IncomingMessage): boolean {
+  if (req.headers['x-forwarded-for']) return false;
+  const addr = req.socket?.remoteAddress || '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function getRateLimitKey(req: http.IncomingMessage): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const entry = pinRateLimits.get(ip);
+  if (!entry) return { allowed: true, retryAfterSec: 0 };
+  if (entry.lockedUntil > now) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+  }
+  if (now - entry.lastAttempt > RATE_LIMIT_WINDOW_MS) {
+    pinRateLimits.delete(ip);
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordFailedPin(ip: string): { locked: boolean; remaining: number; retryAfterSec: number } {
+  const now = Date.now();
+  const prev = pinRateLimits.get(ip);
+  const failedCount = prev && now - prev.lastAttempt <= RATE_LIMIT_WINDOW_MS ? prev.failedCount + 1 : 1;
+  if (failedCount >= MAX_PIN_ATTEMPTS) {
+    pinRateLimits.set(ip, { failedCount: 0, lockedUntil: now + PIN_LOCKOUT_MS, lastAttempt: now });
+    return { locked: true, remaining: 0, retryAfterSec: Math.ceil(PIN_LOCKOUT_MS / 1000) };
+  }
+  pinRateLimits.set(ip, { failedCount, lockedUntil: 0, lastAttempt: now });
+  return { locked: false, remaining: MAX_PIN_ATTEMPTS - failedCount, retryAfterSec: 0 };
+}
+
+function clearFailedPin(ip: string) {
+  pinRateLimits.delete(ip);
+}
+
+function evictOldestIdleSession() {
+  let oldestKey: string | null = null;
+  let oldestTime = Infinity;
+  for (const [key, sess] of sessions.entries()) {
+    if (key === 'DEFAULT') continue;
+    if (getSessionClients(key).length === 0 && sess.lastActivity < oldestTime) {
+      oldestTime = sess.lastActivity;
+      oldestKey = key;
+    }
+  }
+  if (oldestKey) {
+    sessions.delete(oldestKey);
+  }
 }
 
 function getOrCreateSession(sessionId: string): SessionData {
-  const normalized = 'DEFAULT';
+  const normalized = normalizeSessionId(sessionId);
   let session = sessions.get(normalized);
   if (!session) {
+    if (sessions.size >= MAX_SESSIONS) {
+      evictOldestIdleSession();
+    }
     session = {
       pin: generatePin(),
+      hostDeviceId: null,
       note: {
         id: 'note-1',
         content: '',
@@ -72,15 +163,20 @@ function getOrCreateSession(sessionId: string): SessionData {
       deletedIds: new Set(),
       deletedContents: new Set(),
       lastClearedAt: 0,
+      lastActivity: Date.now(),
     };
     sessions.set(normalized, session);
+  } else {
+    session.lastActivity = Date.now();
   }
   return session;
 }
 
 function broadcastToSession(sessionId: string, payload: any, senderWs?: WebSocket) {
+  const normalized = normalizeSessionId(sessionId);
   const json = JSON.stringify(payload);
-  for (const [ws] of clients.entries()) {
+  for (const [ws, meta] of clients.entries()) {
+    if (meta.sessionId !== normalized) continue;
     if (ws.readyState === WebSocket.OPEN) {
       if (!senderWs || ws !== senderWs) {
         ws.send(json);
@@ -90,8 +186,10 @@ function broadcastToSession(sessionId: string, payload: any, senderWs?: WebSocke
 }
 
 function getSessionClients(sessionId: string) {
+  const normalized = normalizeSessionId(sessionId);
   const result: Array<{ deviceId: string; deviceName: string; deviceType: string; isTyping?: boolean }> = [];
   for (const [, meta] of clients.entries()) {
+    if (meta.sessionId !== normalized) continue;
     result.push({
       deviceId: meta.deviceId,
       deviceName: meta.deviceName,
@@ -105,23 +203,60 @@ function getSessionClients(sessionId: string) {
 async function startServer() {
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '2mb' }));
 
-  // API endpoints
+  // Public health check (never exposes session PIN)
   app.get('/api/health', (req, res) => {
-    const defaultSession = getOrCreateSession('DEFAULT');
-    res.json({ status: 'ok', pin: defaultSession.pin, timestamp: Date.now() });
+    res.json({ status: 'ok', e2ee: true, timestamp: Date.now() });
   });
 
+  // Public Privacy Policy route (for Play Store listing & browser access)
+  app.get('/privacy', (req, res) => {
+    const filePath =
+      process.env.NODE_ENV === 'production'
+        ? path.resolve(__dirname, 'dist/privacy.html')
+        : path.resolve(__dirname, 'public/privacy.html');
+    res.sendFile(filePath);
+  });
+
+  // Helper to authorize PIN-protected REST endpoints with brute-force lockout
+  const requirePinHeader = (
+    req: express.Request,
+    res: express.Response,
+    rawSessionId: string
+  ): { sessionId: string; session: SessionData } | null => {
+    const ip = getRateLimitKey(req);
+    const limit = checkRateLimit(ip);
+    if (!limit.allowed) {
+      res.status(429).json({ error: `Too many PIN attempts. Retry in ${limit.retryAfterSec}s.` });
+      return null;
+    }
+    const sessionId = normalizeSessionId(rawSessionId);
+    const session = sessionId === 'DEFAULT' ? getOrCreateSession('DEFAULT') : sessions.get(sessionId);
+    const provided = String(req.headers['x-clipsync-pin'] || '');
+    if (!session || !timingSafePinEqual(provided, session.pin)) {
+      const fail = recordFailedPin(ip);
+      const msg = fail.locked
+        ? `Too many wrong PINs. Locked for ${fail.retryAfterSec}s.`
+        : 'Invalid room or x-clipsync-pin header.';
+      res.status(fail.locked ? 429 : 401).json({ error: msg });
+      return null;
+    }
+    clearFailedPin(ip);
+    session.lastActivity = Date.now();
+    return { sessionId, session };
+  };
+
   app.get('/api/session/:id', (req, res) => {
-    const session = getOrCreateSession(req.params.id);
+    const auth = requirePinHeader(req, res, req.params.id);
+    if (!auth) return;
     res.json({
-      sessionId: 'DEFAULT',
-      note: session.note,
-      history: session.history,
-      activeDevices: getSessionClients('DEFAULT').length,
+      sessionId: auth.sessionId,
+      note: auth.session.note,
+      history: auth.session.history,
+      activeDevices: getSessionClients(auth.sessionId).length,
     });
   });
 
@@ -146,12 +281,13 @@ async function startServer() {
     });
   });
 
-  // REST paste endpoint for quick webhooks / script integration
+  // REST paste endpoint for quick webhooks / script integration (PIN-protected)
   app.post('/api/session/:id/paste', (req, res) => {
-    const sessionId = 'DEFAULT';
-    const session = getOrCreateSession(sessionId);
-    const text = req.body.text || '';
-    const device = req.body.device || 'API / Webhook';
+    const auth = requirePinHeader(req, res, req.params.id);
+    if (!auth) return;
+    const { sessionId, session } = auth;
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const device = typeof req.body?.device === 'string' ? req.body.device.slice(0, 64) : 'API / Webhook';
 
     if (!text.trim()) {
       return res.status(400).json({ error: 'Text cannot be empty' });
@@ -184,12 +320,15 @@ async function startServer() {
   });
 
   // WebSocket connections
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
     let currentSessionId = 'DEFAULT';
+    const isLoopback = isStrictLoopback(req);
+    const clientIp = getRateLimitKey(req);
 
     ws.on('message', (data) => {
       try {
         const msg = JSON.parse(data.toString());
+        if (!msg || typeof msg.type !== 'string') return;
 
         // Heartbeat ping/pong
         if (msg.type === 'ping') {
@@ -202,25 +341,88 @@ async function startServer() {
         }
 
         if (msg.type === 'join') {
-          currentSessionId = 'DEFAULT';
-          const session = getOrCreateSession(currentSessionId);
-
-          if (!msg.isDesktop && session.pin && msg.pin && msg.pin.trim() !== session.pin) {
-            ws.send(JSON.stringify({
-              type: 'auth:error',
-              sessionId: currentSessionId,
-              requiresPin: true,
-              message: 'Incorrect PIN',
-            }));
-            return;
+          const requestedSessionId = normalizeSessionId(msg.sessionId);
+          // If this socket was previously authenticated in a different room, remove old presence cleanly
+          const prevMeta = clients.get(ws);
+          if (prevMeta && prevMeta.sessionId !== requestedSessionId) {
+            clients.delete(ws);
+            broadcastToSession(prevMeta.sessionId, {
+              type: 'presence',
+              clients: getSessionClients(prevMeta.sessionId),
+              event: 'left',
+              deviceName: prevMeta.deviceName,
+            });
           }
+
+          currentSessionId = requestedSessionId;
+          const session = getOrCreateSession(currentSessionId);
+          const roomClientCount = getSessionClients(currentSessionId).length;
+          const incomingDeviceId =
+            typeof msg.deviceId === 'string' && msg.deviceId.trim()
+              ? msg.deviceId.trim().slice(0, 64)
+              : 'dev-' + crypto.randomBytes(4).toString('hex');
+
+          // Host claim: strict loopback desktop OR the very first creator claiming an empty unclaimed room
+          const isLocalDesktopHost = Boolean(isLoopback && msg.isDesktop);
+          const isCustomRoom = currentSessionId !== 'DEFAULT' && currentSessionId.length >= 6;
+          const isInitialHostClaim = Boolean(
+            !session.hostDeviceId && roomClientCount === 0 && (msg.isDesktop || isCustomRoom)
+          );
+          const isVerifiedHost = isLocalDesktopHost || isInitialHostClaim;
+
+          if (!isVerifiedHost && session.pin) {
+            const limit = checkRateLimit(clientIp);
+            if (!limit.allowed) {
+              ws.send(JSON.stringify({
+                type: 'auth:error',
+                sessionId: currentSessionId,
+                requiresPin: true,
+                locked: true,
+                retryAfterSec: limit.retryAfterSec,
+                message: `Too many tries. Wait ${limit.retryAfterSec}s`,
+              }));
+              return;
+            }
+
+            const providedPin = typeof msg.pin === 'string' ? msg.pin : '';
+            if (!timingSafePinEqual(providedPin, session.pin)) {
+              const fail = recordFailedPin(clientIp);
+              ws.send(JSON.stringify({
+                type: 'auth:error',
+                sessionId: currentSessionId,
+                requiresPin: true,
+                locked: fail.locked,
+                retryAfterSec: fail.retryAfterSec,
+                message: fail.locked
+                  ? `Locked for ${fail.retryAfterSec}s`
+                  : `Incorrect PIN (${fail.remaining} left)`,
+              }));
+              return;
+            }
+            clearFailedPin(clientIp);
+          }
+
+          if (isVerifiedHost && !session.hostDeviceId) {
+            session.hostDeviceId = incomingDeviceId;
+            // Preserve the host's non-placeholder 4-digit PIN across server restarts
+            if (
+              isInitialHostClaim &&
+              typeof msg.pin === 'string' &&
+              /^\d{4}$/.test(msg.pin.trim()) &&
+              msg.pin.trim() !== '4819'
+            ) {
+              session.pin = msg.pin.trim();
+            }
+          }
+          const isHost = isVerifiedHost || (session.hostDeviceId === incomingDeviceId);
 
           clients.set(ws, {
             ws,
             sessionId: currentSessionId,
-            deviceId: msg.deviceId || 'dev-' + Math.random().toString(36).substring(2, 7),
-            deviceName: msg.deviceName || 'Browser',
-            deviceType: msg.deviceType || 'desktop',
+            deviceId: incomingDeviceId,
+            deviceName: typeof msg.deviceName === 'string' ? msg.deviceName.slice(0, 64) : 'Browser',
+            deviceType: msg.deviceType === 'mobile' || msg.deviceType === 'tablet' ? msg.deviceType : 'desktop',
+            isHost,
           });
 
           // 1. Smart Active Note Resolution on Handshake
@@ -321,15 +523,55 @@ async function startServer() {
             event: 'joined',
             deviceName: msg.deviceName,
           });
-        } else if (msg.type === 'pin:update') {
+          return;
+        }
+
+        // All other actions strictly require an authenticated joined socket
+        const senderMeta = clients.get(ws);
+        if (!senderMeta) {
+          ws.send(JSON.stringify({
+            type: 'auth:error',
+            sessionId: currentSessionId,
+            requiresPin: true,
+            message: 'Authentication required',
+          }));
+          return;
+        }
+        currentSessionId = senderMeta.sessionId;
+
+        if (msg.type === 'pin:update') {
+          if (!senderMeta.isHost) return;
           const session = getOrCreateSession(currentSessionId);
-          if (msg.pin && msg.pin.trim()) {
+          if (typeof msg.pin === 'string' && /^\d{4}$/.test(msg.pin.trim())) {
             session.pin = msg.pin.trim();
             broadcastToSession(currentSessionId, {
               type: 'pin:updated',
               pin: session.pin,
             });
           }
+        } else if (msg.type === 'device:kick') {
+          if (!senderMeta.isHost) return;
+          const targetId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId : '';
+          if (!targetId || targetId === senderMeta.deviceId) return;
+          for (const [clientWs, meta] of clients.entries()) {
+            if (meta.sessionId === currentSessionId && meta.deviceId === targetId) {
+              try {
+                clientWs.send(JSON.stringify({
+                  type: 'auth:error',
+                  kicked: true,
+                  requiresPin: true,
+                  message: 'Disconnected by host',
+                }));
+                clientWs.close(4003, 'Disconnected by host');
+              } catch {}
+              clients.delete(clientWs);
+            }
+          }
+          broadcastToSession(currentSessionId, {
+            type: 'presence',
+            clients: getSessionClients(currentSessionId),
+            event: 'kicked',
+          });
         } else if (msg.type === 'text:update') {
           const session = getOrCreateSession(currentSessionId);
 
@@ -426,14 +668,14 @@ async function startServer() {
             type: 'history:update',
             history: session.history,
           });
-        } else if (msg.type === 'ping:notify') {
+        } else if (msg.type === 'ping:notify' || msg.type === 'ping:buzz') {
           if (!currentSessionId) return;
           // Notify other devices (e.g. beep, haptic, visual bounce)
           broadcastToSession(
             currentSessionId,
             {
               type: 'ping:notify',
-              fromDevice: msg.deviceName || 'Device',
+              fromDevice: senderMeta.deviceName || 'Device',
               timestamp: Date.now(),
             },
             ws

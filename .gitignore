@@ -9,3 +9,6 @@ coverage/
 electron/node_modules/
 electron/dist/
 electron/dist-electron/
+*.jks
+*.keystore
+

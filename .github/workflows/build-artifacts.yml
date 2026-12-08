@@ -30,7 +30,12 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Build Web Application
-        run: npm run build
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_PLAY_STORE_BUILD: 'false'
+        run: |
+          export VITE_APP_VERSION="$(node -p "require('./electron/package.json').version")"
+          npm run build
 
       - name: Upload Web Dist Artifact
         uses: actions/upload-artifact@v4
@@ -73,7 +78,7 @@ jobs:
       - name: Upload Windows Setup EXE
         uses: actions/upload-artifact@v4
         with:
-          name: ClipSync-Windows-Setup-Installer
+          name: NoteJotter-Windows-Setup-Installer
           path: electron/dist-electron/*.exe
           if-no-files-found: warn
           retention-days: 30
@@ -131,14 +136,49 @@ jobs:
       - name: Copy & Rename APK
         run: |
           mkdir -p release-apk
-          cp android/app/build/outputs/apk/debug/*.apk release-apk/ClipSync-Android.apk
+          cp android/app/build/outputs/apk/debug/*.apk release-apk/NoteJotter-Android.apk
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: ClipSync-Android-APK
-          path: release-apk/ClipSync-Android.apk
+          name: NoteJotter-Android-APK
+          path: release-apk/NoteJotter-Android.apk
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Build Signed Play Store Release AAB (when signing secrets are set)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_APP_ID: ${{ vars.ANDROID_APP_ID }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Skipping signed Play Store .aab build (ANDROID_KEYSTORE_BASE64 secret not configured)."
+            exit 0
+          fi
+          KEYSTORE_FILE="${RUNNER_TEMP}/notejotter-upload-keystore.jks"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          export ANDROID_VERSION_NAME="$(node -p "require('./electron/package.json').version")"
+          export ANDROID_VERSION_CODE="${GITHUB_RUN_NUMBER}"
+          # Rebuild web bundle with external GitHub APK updater disabled for Google Play compliance
+          VITE_PLAY_STORE_BUILD=true VITE_APP_VERSION="$ANDROID_VERSION_NAME" npm run build
+          npx cap sync android
+          cd android
+          ./gradlew bundleRelease --stacktrace
+          cd ..
+          mkdir -p release-aab
+          cp android/app/build/outputs/bundle/release/*.aab release-aab/NoteJotter-PlayStore-Release.aab
+
+      - name: Upload Play Store Release AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoteJotter-PlayStore-Release-AAB
+          path: release-aab/NoteJotter-PlayStore-Release.aab
+          if-no-files-found: ignore
           retention-days: 30
 
   # ========================================================
@@ -155,36 +195,40 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Read App Version
+        id: app_version
+        run: echo "version=$(node -p "require('./electron/package.json').version")" >> "$GITHUB_OUTPUT"
+
       - name: Download Windows Installer
         uses: actions/download-artifact@v4
         with:
-          name: ClipSync-Windows-Setup-Installer
+          name: NoteJotter-Windows-Setup-Installer
           path: release-files
 
       - name: Download Android APK
         uses: actions/download-artifact@v4
         with:
-          name: ClipSync-Android-APK
+          name: NoteJotter-Android-APK
           path: release-files
 
       - name: Publish Official GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: ClipSync v1.0.0
+          tag_name: v${{ steps.app_version.outputs.version }}
+          name: NoteJotter v${{ steps.app_version.outputs.version }}
           body: |
-            ### 🚀 ClipSync v1.0.0 Official Release
+            ### NoteJotter v${{ steps.app_version.outputs.version }} Official Release
 
             Download and install on your devices:
 
-            - 💻 **Windows Desktop**: `ClipSync Setup 1.0.0.exe` (Windows 10/11 sticky note application with serverless LAN sync)
-            - 📱 **Android Mobile**: `ClipSync-Android.apk` (Native Android mobile app with instant camera QR scanning and 1-tap New Note)
+            - **Windows Desktop**: `NoteJotter Setup ${{ steps.app_version.outputs.version }}.exe`
+            - **Android Mobile**: `NoteJotter-Android.apk` (for Play Store uploads, download the signed `.aab` artifact from the Actions run)
 
             #### Highlights:
-            - ⚡ Instant real-time LAN clipboard sync between PC and phone
-            - 📷 Instant QR Code camera pairing: Point your phone at the PC screen to pair
-            - 📝 Minimalist sticky note UI with customizable color themes
-            - 🔒 100% private: Direct local Wi-Fi synchronization with zero cloud tracking
+            - End-to-end encrypted (AES-256-GCM) live note and clipboard sync
+            - Instant QR code pairing with unique private rooms for hosted HTTPS sessions
+            - PIN protection with brute-force lockout and host device controls
+            - Works offline for local note-taking and local LAN sync
           files: release-files/*
           draft: false
           prerelease: false

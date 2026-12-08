@@ -115,15 +115,21 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
             )}
           </div>
         ) : (
-          <p className="text-[11px] text-amber-300/90 text-center py-2">{scannerError}</p>
+          <p className="text-[11px] text-amber-300/90 text-center py-2">
+            {scannerError} — paste an invite link or IP below
+          </p>
         )}
+
+        <p className="text-[10px] text-neutral-400 text-center leading-tight px-1">
+          Camera scans QR codes on-device only. No images are saved or uploaded.
+        </p>
 
         <form onSubmit={handleManualSubmit} className="flex items-center gap-1.5">
           <input
             type="text"
             value={manualInput}
             onChange={(e) => setManualInput(e.target.value)}
-            placeholder="PC IP..."
+            placeholder="https:// link or IP..."
             className="flex-1 min-w-0 px-2.5 py-1.5 bg-white/[0.07] text-xs text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
           />
           <button

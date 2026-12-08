@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   setPin: (newPin) => ipcRenderer.invoke('lan:set-pin', newPin),
   regeneratePin: () => ipcRenderer.invoke('lan:regenerate-pin'),
+  kickDevice: (deviceId) => ipcRenderer.invoke('lan:kick-device', deviceId),
   onPortUpdated: (callback) => {
     const handler = (event, port) => callback(port);
     ipcRenderer.on('lan:port-updated', handler);
@@ -42,4 +43,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   toggleAlwaysOnTop: (flag) => ipcRenderer.invoke('window:toggle-always-on-top', flag),
   toggleWidgetMode: (isWidget) => ipcRenderer.invoke('window:toggle-widget-mode', isWidget),
   snapWindow: (layout) => ipcRenderer.send('window:snap', layout),
+  getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
 });

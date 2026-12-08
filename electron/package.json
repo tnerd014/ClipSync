@@ -1,8 +1,8 @@
 {
-  "name": "clipsync-desktop",
+  "name": "notejotter-desktop",
   "version": "1.0.0",
   "description": "Cross-device sticky note and clipboard sync for Windows desktop (Serverless LAN sync)",
-  "author": "ClipSync Team",
+  "author": "NoteJotter",
   "main": "main.cjs",
   "scripts": {
     "start": "electron main.cjs",
@@ -16,8 +16,8 @@
     "electron-builder": "^25.1.8"
   },
   "build": {
-    "appId": "com.clipsync.desktop",
-    "productName": "ClipSync",
+    "appId": "com.notejotter.desktop",
+    "productName": "NoteJotter",
     "asar": true,
     "directories": {
       "output": "dist-electron"

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — NoteJotter</title>
+    <meta
+      name="description"
+      content="Privacy Policy for NoteJotter live note and clipboard sync application."
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #181310;
+        color: #f3ede7;
+        line-height: 1.6;
+        padding: 32px 16px;
+      }
+      main {
+        max-width: 680px;
+        margin: 0 auto;
+        background: #221b17;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 16px;
+        padding: 28px 24px;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.5rem;
+        letter-spacing: -0.02em;
+      }
+      .updated {
+        margin: 0 0 24px;
+        font-size: 0.85rem;
+        color: #b7a99c;
+      }
+      h2 {
+        margin: 22px 0 8px;
+        font-size: 1.05rem;
+        color: #f9d99a;
+      }
+      p,
+      li {
+        font-size: 0.94rem;
+        color: #e4dad1;
+      }
+      ul {
+        padding-left: 20px;
+        margin: 8px 0;
+      }
+      li {
+        margin-bottom: 6px;
+      }
+      a {
+        color: #f9d99a;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>NoteJotter Privacy Policy</h1>
+      <p class="updated">Last updated: December 2026</p>
+
+      <p>
+        NoteJotter is a private sticky-note and clipboard synchronization tool. We designed NoteJotter
+        to keep your notes under your control with zero user accounts, zero advertising, and zero
+        third-party analytics or tracking SDKs.
+      </p>
+
+      <h2>1. Data Stored on Your Device</h2>
+      <ul>
+        <li>
+          <strong>Notes &amp; Clip History:</strong> Stored locally on your device so your notes
+          work offline. Automatic Android cloud backups are disabled so your private notes, PINs,
+          and encryption keys are not copied to external backup storage.
+        </li>
+        <li>
+          <strong>Pairing Settings:</strong> Your room code, pairing PIN, connection host address,
+          and optional end-to-end encryption key are stored locally on your device.
+        </li>
+      </ul>
+
+      <h2>2. Sync &amp; End-to-End Encryption</h2>
+      <p>
+        When you choose to pair devices, notes and clip history are transmitted directly to the host
+        or session you specify over encrypted connections (HTTPS / WSS). When End-to-End Encryption
+        (AES-256-GCM) is enabled, content is encrypted on your device before transmission using a
+        key shared only between your paired devices (via QR code URL fragment or manual entry). Any
+        relay server forwards session data in memory only and does not receive your encryption key
+        or persist your notes to a permanent database.
+      </p>
+
+      <h2>3. Device Permissions</h2>
+      <ul>
+        <li>
+          <strong>Camera (Optional):</strong> Used solely to scan pairing QR codes on-device when
+          you open the scanner. No photos or video frames are saved, recorded, or uploaded.
+        </li>
+        <li>
+          <strong>Clipboard:</strong> Accessed only when you explicitly tap Copy or Paste. NoteJotter
+          does not silently monitor your clipboard in the background.
+        </li>
+        <li>
+          <strong>Network / Wi-Fi State:</strong> Used to establish and maintain live sync with your
+          chosen host device or room.
+        </li>
+        <li>
+          <strong>Vibration:</strong> Used for subtle haptic feedback on button presses and pairing
+          buzz alerts.
+        </li>
+      </ul>
+
+      <h2>4. Data Sharing &amp; Third Parties</h2>
+      <p>
+        NoteJotter does not sell, rent, or share your personal data with third parties. The app
+        contains no ads, tracking pixels, crash-reporting trackers, or marketing SDKs.
+      </p>
+
+      <h2>5. Deleting Your Data</h2>
+      <p>
+        You can delete individual notes or clear clip history at any time inside the app. Clearing
+        the app's storage or uninstalling NoteJotter permanently removes all locally stored notes,
+        pairing PINs, and encryption keys. Rotating your room code, PIN, or encryption key
+        immediately isolates new sessions from previously paired devices.
+      </p>
+
+      <h2>6. Children's Privacy</h2>
+      <p>
+        NoteJotter is a general-purpose productivity utility and is not directed at children under 13.
+        We do not knowingly collect personal information from children.
+      </p>
+
+      <h2>7. Contact</h2>
+      <p>
+        If you have questions or requests regarding this Privacy Policy, please reach out using the
+        developer support email listed on the official NoteJotter app store page.
+      </p>
+    </main>
+  </body>
+</html>

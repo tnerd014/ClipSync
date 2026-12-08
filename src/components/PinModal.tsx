@@ -25,7 +25,7 @@ export const PinModal: React.FC<PinModalProps> = ({
         inputRefs.current[0]?.focus();
       }, 100);
     }
-  }, [isOpen]);
+  }, [isOpen, errorMessage]);
 
   if (!isOpen) return null;
 
@@ -120,8 +120,8 @@ export const PinModal: React.FC<PinModalProps> = ({
           </div>
 
           {errorMessage && (
-            <p className="text-[11px] text-red-400 text-center leading-none">
-              Incorrect PIN
+            <p className="text-[11px] text-red-400 text-center leading-snug break-words">
+              {errorMessage}
             </p>
           )}
 

@@ -6,15 +6,111 @@ import {
   playPingChime, 
   triggerHaptic 
 } from './utils/device';
+import {
+  generateE2eeKey,
+  encryptText,
+  decryptText,
+  isEncryptedPayload,
+  isWebCryptoAvailable,
+  extractKeyFromUrl,
+  extractKeyFromCurrentWindow,
+} from './utils/crypto';
 import { NoteState, ClipItem, ConnectedDevice, StickyColor } from './types';
 import { AndroidApp } from './platforms/AndroidApp';
 import { WindowsApp } from './platforms/WindowsApp';
 import { LanDirectModal } from './components/LanDirectModal';
 import { QrScannerModal } from './components/QrScannerModal';
 import { PermissionsModal } from './components/PermissionsModal';
+import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
+import { UpdateModal } from './components/UpdateModal';
 import { PinModal } from './components/PinModal';
 import { TroubleshootModal } from './components/TroubleshootModal';
-import { WifiOff, Bell, CheckCircle2, QrCode, Lock, ShieldAlert } from 'lucide-react';
+import {
+  IS_PLAY_STORE_BUILD,
+  UpdateCheckResult,
+  UpdateReleaseInfo,
+  checkForGitHubUpdate,
+  clearSkippedVersion,
+  getBuildAppVersion,
+  getConfiguredGitHubRepo,
+  getSkippedVersion,
+  setSkippedVersion,
+} from './utils/updater';
+import { Bell, CheckCircle2, QrCode } from 'lucide-react';
+
+function buildWebSocketUrl(rawHost: string, port: number): string {
+  const trimmed = (rawHost || '').trim();
+  if (trimmed.startsWith('wss://') || trimmed.startsWith('ws://')) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('https://')) {
+    try {
+      const u = new URL(trimmed);
+      return `wss://${u.host}`;
+    } catch {
+      return `wss://${trimmed.slice('https://'.length)}`;
+    }
+  }
+  if (trimmed.startsWith('http://')) {
+    try {
+      const u = new URL(trimmed);
+      return `ws://${u.host}`;
+    } catch {
+      return `ws://${trimmed.slice('http://'.length)}`;
+    }
+  }
+  const hostOnly = trimmed && trimmed !== 'localhost' ? trimmed : '127.0.0.1';
+  if (hostOnly.includes(':')) {
+    return `ws://${hostOnly}`;
+  }
+  if (port === 443) {
+    return `wss://${hostOnly}`;
+  }
+  return `ws://${hostOnly}:${port || 8432}`;
+}
+
+function generateSecurePinBrowser(): string {
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return String(1000 + (arr[0] % 9000));
+  }
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 chars (power of 2, no modulo bias)
+
+function sanitizeRoomId(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+}
+
+function generateSecureRoomId(length = 8): string {
+  const bytes = new Uint8Array(length);
+  if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += ROOM_ALPHABET[bytes[i] & 31];
+  }
+  return out;
+}
+
+function isHostedHttpsBrowser(): boolean {
+  if (typeof window === 'undefined') return false;
+  const isElectronEnv = Boolean((window as any).electronAPI) || /Electron/i.test(navigator.userAgent);
+  const isCapacitorEnv = Boolean((window as any).Capacitor?.isNativePlatform?.() || (window as any).Capacitor);
+  if (isElectronEnv || isCapacitorEnv) return false;
+  return (
+    window.location.protocol === 'https:' &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1'
+  );
+}
 
 // Safe localStorage wrapper to prevent QuotaExceededError in mobile webviews
 function safeStorageSet(key: string, value: string) {
@@ -70,12 +166,22 @@ export default function App() {
 
   const isMobile = currentPlatform === 'android';
 
-  // Local Area Network (LAN) IP & Port for serverless direct Wi-Fi sync
+  // Local Area Network (LAN) IP & Port (or HTTPS origin when hosted on the web)
   const [lanIp, setLanIp] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const urlHost = params.get('host');
       if (urlHost) return urlHost;
+      if (isHostedHttpsBrowser()) {
+        if (params.has('room')) {
+          safeStorageSet('clipsync_lan_ip', window.location.hostname);
+          safeStorageSet(
+            'clipsync_lan_port',
+            String(window.location.port ? parseInt(window.location.port, 10) : 443)
+          );
+        }
+        return window.location.hostname;
+      }
       const saved = localStorage.getItem('clipsync_lan_ip');
       if (saved) return saved;
       return window.location.hostname === 'localhost' ? '127.0.0.1' : window.location.hostname;
@@ -87,7 +193,13 @@ export default function App() {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const urlPort = params.get('port');
-      if (urlPort) return parseInt(urlPort, 10);
+      if (urlPort) {
+        const parsed = parseInt(urlPort, 10);
+        if (!isNaN(parsed) && !(isHostedHttpsBrowser() && parsed === 8432)) return parsed;
+      }
+      if (isHostedHttpsBrowser()) {
+        return window.location.port ? parseInt(window.location.port, 10) : 443;
+      }
       const saved = localStorage.getItem('clipsync_lan_port');
       if (saved) return parseInt(saved, 10);
       if (window.location.port && window.location.port !== '3000') {
@@ -97,7 +209,7 @@ export default function App() {
     return 8432;
   });
 
-  // Pairing Security PIN (4-digit numeric code to protect against rogue LAN devices)
+  // Pairing Security PIN (4-digit numeric code to protect against unauthorized devices)
   const [pin, setPin] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
@@ -108,8 +220,64 @@ export default function App() {
       }
       const saved = localStorage.getItem('clipsync_pin');
       if (saved) return saved;
+      if (isHostedHttpsBrowser()) {
+        const freshPin = generateSecurePinBrowser();
+        safeStorageSet('clipsync_pin', freshPin);
+        return freshPin;
+      }
     }
     return '4819';
+  });
+
+  // End-to-End Encryption (AES-256-GCM) key — stays strictly on paired devices
+  const [e2eeKey, setE2eeKey] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const urlKey = extractKeyFromCurrentWindow();
+    if (urlKey) {
+      safeStorageSet('clipsync_e2ee_key', urlKey);
+      return urlKey;
+    }
+    const saved = localStorage.getItem('clipsync_e2ee_key');
+    if (saved) return saved;
+    if (currentPlatform === 'windows' && isWebCryptoAvailable()) {
+      try {
+        const fresh = generateE2eeKey();
+        safeStorageSet('clipsync_e2ee_key', fresh);
+        return fresh;
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  });
+
+  const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    if (!isWebCryptoAvailable()) return false;
+    const urlKey = extractKeyFromCurrentWindow();
+    if (urlKey) {
+      safeStorageSet('clipsync_e2ee_enabled', 'true');
+      return true;
+    }
+    const savedPref = localStorage.getItem('clipsync_e2ee_enabled');
+    if (savedPref === 'false') return false;
+    if (savedPref === 'true') return true;
+    return currentPlatform === 'windows';
+  });
+
+  // Windows-to-Windows Client Mode: when set, Electron connects to another PC's LAN/relay server
+  const [remotePcTarget, setRemotePcTarget] = useState<{ host: string; port: number } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem('clipsync_remote_target');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.host === 'string' && parsed.host.trim()) {
+          return { host: parsed.host.trim(), port: Number(parsed.port) || 8432 };
+        }
+      }
+    } catch {}
+    return null;
   });
 
   const [allIps, setAllIps] = useState<Array<{ name: string; ip: string }>>([]);
@@ -120,15 +288,60 @@ export default function App() {
     return Boolean((window as any).electronAPI) || /Electron/i.test(navigator.userAgent);
   });
 
-  // Unified Workspace Session (protected by 4-digit PIN)
+  // Scrub pairing secrets (PIN / #k= key) from browser address bar after capturing
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      let dirty = false;
+      if (url.searchParams.has('pin')) {
+        url.searchParams.delete('pin');
+        dirty = true;
+      }
+      if (url.searchParams.has('k')) {
+        url.searchParams.delete('k');
+        dirty = true;
+      }
+      if (url.hash && url.hash.includes('k=')) {
+        url.hash = '';
+        dirty = true;
+      }
+      if (dirty && window.history?.replaceState) {
+        window.history.replaceState({}, document.title, url.pathname + url.search);
+      }
+    } catch {}
+  }, []);
+
+  // Workspace Session ID: unique random room on hosted HTTPS web, DEFAULT for local LAN Wi-Fi pairing
   const [sessionId, setSessionId] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const roomParam = params.get('room');
       if (roomParam && roomParam.trim()) {
-        const r = roomParam.trim().toUpperCase();
-        safeStorageSet('clipsync_room', r);
-        return r;
+        const cleaned = sanitizeRoomId(roomParam);
+        if (cleaned) {
+          safeStorageSet('clipsync_room', cleaned);
+          return cleaned;
+        }
+      }
+      const savedRoom = sanitizeRoomId(localStorage.getItem('clipsync_room') || '');
+      if (isHostedHttpsBrowser()) {
+        if (savedRoom && savedRoom !== 'DEFAULT') {
+          return savedRoom;
+        }
+        const freshRoom = generateSecureRoomId();
+        safeStorageSet('clipsync_room', freshRoom);
+        return freshRoom;
+      }
+      // On Android APK or Electron joined to a remote HTTPS server, restore saved custom room
+      const savedIp = (localStorage.getItem('clipsync_lan_ip') || '').trim();
+      const savedRemote = localStorage.getItem('clipsync_remote_target') || '';
+      if (
+        savedRoom &&
+        savedRoom !== 'DEFAULT' &&
+        (/^(https|wss):\/\//i.test(savedIp) || /https?:\/\/|wss?:\/\//i.test(savedRemote))
+      ) {
+        return savedRoom;
       }
     }
     return 'DEFAULT';
@@ -180,6 +393,11 @@ export default function App() {
   const [isLanModalOpen, setIsLanModalOpen] = useState(false);
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [isPermissionsOpen, setIsPermissionsOpen] = useState(false);
+  const [isPrivacyOpen, setIsPrivacyOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(() => getBuildAppVersion());
+  const [skippedVersion, setSkippedVersionState] = useState<string>(() => getSkippedVersion());
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateReleaseInfo | null>(null);
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
   const [pinErrorMessage, setPinErrorMessage] = useState<string | null>(null);
   const [isTroubleshootOpen, setIsTroubleshootOpen] = useState(false);
@@ -198,6 +416,58 @@ export default function App() {
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const lastPongRef = useRef<number>(Date.now());
   const typingTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const suppressReconnectRef = useRef<boolean>(false);
+  const decryptWarnedRef = useRef<boolean>(false);
+  const e2eeKeyRef = useRef<string>(e2eeKey);
+  const e2eeEnabledRef = useRef<boolean>(e2eeEnabled);
+  const remotePcTargetRef = useRef<{ host: string; port: number } | null>(remotePcTarget);
+
+  useEffect(() => {
+    e2eeKeyRef.current = e2eeKey;
+    decryptWarnedRef.current = false;
+  }, [e2eeKey]);
+
+  useEffect(() => {
+    e2eeEnabledRef.current = e2eeEnabled;
+  }, [e2eeEnabled]);
+
+  useEffect(() => {
+    remotePcTargetRef.current = remotePcTarget;
+  }, [remotePcTarget]);
+
+  const isE2eeActive = Boolean(e2eeEnabled && e2eeKey.trim() && isWebCryptoAvailable());
+
+  const encryptForWire = useCallback(async (plaintext: string): Promise<string> => {
+    if (!plaintext) return '';
+    if (!e2eeEnabledRef.current || !e2eeKeyRef.current.trim() || !isWebCryptoAvailable()) {
+      return plaintext;
+    }
+    return encryptText(plaintext, e2eeKeyRef.current);
+  }, []);
+
+  const decryptHistoryList = useCallback(
+    async (items: ClipItem[]): Promise<{ clips: ClipItem[]; hadUndecryptable: boolean }> => {
+      const secret = e2eeKeyRef.current;
+      let hadUndecryptable = false;
+      const decrypted: ClipItem[] = [];
+      const seen = new Set<string>();
+
+      for (const item of items) {
+        if (!item || typeof item.content !== 'string') continue;
+        const res = await decryptText(item.content, secret);
+        if (!res.ok) {
+          hadUndecryptable = true;
+          continue;
+        }
+        const clean = res.text.trim();
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        decrypted.push({ ...item, content: res.text });
+      }
+      return { clips: decrypted, hadUndecryptable };
+    },
+    []
+  );
 
   const showToast = useCallback((message: string, type: 'info' | 'success' = 'info') => {
     setStatusToast({ message, type });
@@ -265,10 +535,22 @@ export default function App() {
         }
       });
 
-      const unsubMsg = electronAPI.onLanMessage((data: any) => {
+      const unsubMsg = electronAPI.onLanMessage(async (data: any) => {
+        // Ignore local host messages while Electron is connected as a client to another PC
+        if (remotePcTargetRef.current) return;
+
         if (data.type === 'text:update') {
           // Echo suppression: ignore if from our own device
           if (data.senderDeviceId && data.senderDeviceId === deviceId) return;
+
+          const res = await decryptText(String(data.content || ''), e2eeKeyRef.current);
+          if (!res.ok) {
+            if (!decryptWarnedRef.current) {
+              decryptWarnedRef.current = true;
+              showToast('Encrypted update — check E2EE key in Setup', 'info');
+            }
+            return;
+          }
 
           setNote((prev) => {
             if (data.rev && prev.rev && data.rev < prev.rev) {
@@ -276,7 +558,7 @@ export default function App() {
             }
             return {
               ...prev,
-              content: data.content,
+              content: res.text,
               rev: data.rev || (prev.rev || 0) + 1,
               updatedAt: Date.now(),
               updatedBy: data.deviceName || 'Android',
@@ -286,7 +568,8 @@ export default function App() {
           triggerHaptic();
         } else if (data.type === 'history:update') {
           if (Array.isArray(data.history)) {
-            setHistory(data.history);
+            const { clips } = await decryptHistoryList(data.history);
+            setHistory(clips);
           }
         } else if (data.type === 'ping:notify') {
           playPingChime(soundEnabled);
@@ -303,7 +586,7 @@ export default function App() {
         if (unsubPin) unsubPin();
       };
     }
-  }, [soundEnabled, showToast, deviceId]);
+  }, [soundEnabled, showToast, deviceId, decryptHistoryList]);
 
   // Android App Lifecycle: Reconnect immediately when resuming from screen lock or background Doze mode
   useEffect(() => {
@@ -350,52 +633,83 @@ export default function App() {
       }
       setNeedsPairing(false);
 
+      const isJoiningRemotePc = Boolean(remotePcTarget && remotePcTarget.host);
       let wsUrl = '';
-      if (isElectron) {
-        // Desktop Electron connects directly to its own embedded server on loopback
+      if (isJoiningRemotePc && remotePcTarget) {
+        // Windows-to-Windows (or remote relay) Client Mode
+        wsUrl = buildWebSocketUrl(remotePcTarget.host, remotePcTarget.port);
+      } else if (isElectron) {
+        // Desktop Electron Host Mode connects to its own embedded server on loopback
         wsUrl = `ws://127.0.0.1:${targetPort || 8432}`;
       } else if (window.location.hostname && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
-        // Running inside browser connected to PC IP or cloud preview
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        wsUrl = `${protocol}//${window.location.host}`;
+        // Running inside browser connected to PC IP or HTTPS hosted server
+        const isExplicitSecureRemote =
+          /^(https|wss):\/\//i.test(targetHost) &&
+          !targetHost.startsWith(window.location.origin);
+        if (isExplicitSecureRemote) {
+          wsUrl = buildWebSocketUrl(targetHost, targetPort || 443);
+        } else {
+          const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+          wsUrl = `${protocol}//${window.location.host}`;
+        }
       } else {
-        // Explicit LAN Host & Port (e.g. Android phone connecting to PC)
-        const hostToUse = (targetHost && targetHost !== '127.0.0.1' && targetHost !== 'localhost') ? targetHost : '127.0.0.1';
-        wsUrl = `ws://${hostToUse}:${targetPort}`;
+        // Explicit LAN Host & Port or remote wss:// URL (e.g. Android phone connecting to PC)
+        wsUrl = buildWebSocketUrl(targetHost || '127.0.0.1', targetPort);
       }
 
       try {
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 
-        ws.onopen = () => {
+        ws.onopen = async () => {
           if (!isMounted) return;
           setIsConnected(true);
           setNeedsPairing(false);
           setPinErrorMessage(null);
           lastPongRef.current = Date.now();
 
-          // Load latest local note & history so both merge smartly on handshake
+          // Load latest local note & history and encrypt before handshake when E2EE is active
           let localHistoryToMerge: ClipItem[] = [];
           let localNoteToMerge: NoteState | undefined = undefined;
           try {
             const rawHist = localStorage.getItem('clipsync_history');
-            if (rawHist) localHistoryToMerge = JSON.parse(rawHist);
+            if (rawHist) {
+              const parsedHist: ClipItem[] = JSON.parse(rawHist);
+              if (Array.isArray(parsedHist)) {
+                localHistoryToMerge = await Promise.all(
+                  parsedHist.map(async (clip) => ({
+                    ...clip,
+                    content: await encryptForWire(clip.content || ''),
+                  }))
+                );
+              }
+            }
             const rawNote = localStorage.getItem('clipsync_note');
-            if (rawNote) localNoteToMerge = JSON.parse(rawNote);
+            if (rawNote) {
+              const parsedNote: NoteState = JSON.parse(rawNote);
+              if (parsedNote && typeof parsedNote.content === 'string') {
+                localNoteToMerge = {
+                  ...parsedNote,
+                  content: await encryptForWire(parsedNote.content),
+                };
+              }
+            }
           } catch {
             // ignore
           }
 
+          if (ws.readyState !== WebSocket.OPEN) return;
+
           ws.send(
             JSON.stringify({
               type: 'join',
-              sessionId: 'DEFAULT',
+              sessionId,
               pin,
               deviceId,
               deviceName: deviceInfo.name,
               deviceType: currentPlatform === 'android' ? 'mobile' : 'desktop',
-              isDesktop: currentPlatform === 'windows',
+              // When joining another PC remotely, authenticate strictly as a remote client
+              isDesktop: currentPlatform === 'windows' && !isJoiningRemotePc,
               note: localNoteToMerge,
               history: localHistoryToMerge,
             })
@@ -414,7 +728,7 @@ export default function App() {
           }, 10000);
         };
 
-        ws.onmessage = (event) => {
+        ws.onmessage = async (event) => {
           try {
             const msg = JSON.parse(event.data);
 
@@ -424,33 +738,54 @@ export default function App() {
               return;
             }
 
-            // PIN Security Authentication Error
+            // PIN Security Authentication Error / Rate-Limit Lockout / Host Kick
             if (msg.type === 'auth:error') {
+              suppressReconnectRef.current = true;
               setPinErrorMessage(msg.message || 'Incorrect PIN');
-              setIsPinModalOpen(true);
               setIsConnected(false);
+              if (msg.kicked) {
+                showToast('Disconnected by host', 'info');
+              }
+              setIsPinModalOpen(true);
               return;
             }
 
             if (msg.type === 'sync') {
+              suppressReconnectRef.current = false;
               if (msg.pin) {
                 setPin(msg.pin);
                 safeStorageSet('clipsync_pin', msg.pin);
               }
+              let missingKey = false;
               if (msg.note && typeof msg.note.content === 'string') {
-                setNote(msg.note);
-                lastSavedContentRef.current = msg.note.content;
+                const decNote = await decryptText(msg.note.content, e2eeKeyRef.current);
+                if (decNote.ok) {
+                  setNote({ ...msg.note, content: decNote.text });
+                  lastSavedContentRef.current = decNote.text;
+                  if (decNote.wasEncrypted && !e2eeEnabledRef.current) {
+                    setE2eeEnabled(true);
+                    safeStorageSet('clipsync_e2ee_enabled', 'true');
+                  }
+                } else {
+                  missingKey = true;
+                }
               }
               if (msg.history && Array.isArray(msg.history)) {
-                setHistory(msg.history);
-                safeStorageSet('clipsync_history', JSON.stringify(msg.history));
+                const { clips, hadUndecryptable } = await decryptHistoryList(msg.history);
+                if (hadUndecryptable) missingKey = true;
+                if (!hadUndecryptable || clips.length > 0 || msg.history.length === 0) {
+                  setHistory(clips);
+                  safeStorageSet('clipsync_history', JSON.stringify(clips));
+                }
               }
               if (msg.clients && Array.isArray(msg.clients)) {
                 const remoteOnly = msg.clients.filter((c: any) => c.deviceId !== deviceId);
                 setConnectedDevices(remoteOnly);
               }
-              if (currentPlatform === 'android') {
-                showToast('Synced with PC', 'success');
+              if (missingKey) {
+                showToast('Encrypted session — scan QR or enter E2EE key in Setup', 'info');
+              } else if (currentPlatform === 'android' || isJoiningRemotePc) {
+                showToast(isJoiningRemotePc ? 'Synced with remote PC' : 'Synced with PC', 'success');
               }
             } else if (msg.type === 'pin:updated') {
               if (msg.pin) {
@@ -462,6 +797,15 @@ export default function App() {
               // Echo suppression: ignore if from our own device
               if (msg.senderDeviceId && msg.senderDeviceId === deviceId) return;
 
+              const dec = await decryptText(String(msg.content || ''), e2eeKeyRef.current);
+              if (!dec.ok) {
+                if (!decryptWarnedRef.current) {
+                  decryptWarnedRef.current = true;
+                  showToast('Encrypted note — enter E2EE key in Setup', 'info');
+                }
+                return;
+              }
+
               // Stale packet rejection: ignore if incoming revision is older than local
               setNote((prev) => {
                 if (msg.rev && prev.rev && msg.rev < prev.rev) {
@@ -469,14 +813,14 @@ export default function App() {
                 }
                 return {
                   ...prev,
-                  content: msg.content,
+                  content: dec.text,
                   rev: msg.rev || (prev.rev || 0) + 1,
                   updatedAt: msg.updatedAt || Date.now(),
                   updatedBy: msg.updatedBy || 'Remote Device',
                 };
               });
 
-              lastSavedContentRef.current = msg.content;
+              lastSavedContentRef.current = dec.text;
               setRemoteTypingDevice(msg.updatedBy || 'Remote Device');
               if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
               typingTimerRef.current = setTimeout(() => setRemoteTypingDevice(null), 1200);
@@ -492,11 +836,20 @@ export default function App() {
               }));
             } else if (msg.type === 'history:update') {
               if (Array.isArray(msg.history)) {
-                setHistory(msg.history);
+                const { clips, hadUndecryptable } = await decryptHistoryList(msg.history);
+                if (!hadUndecryptable || clips.length > 0 || msg.history.length === 0) {
+                  setHistory(clips);
+                }
               }
             } else if (msg.type === 'history:add') {
-              if (msg.clip) {
-                setHistory((prev) => [msg.clip, ...prev.filter(c => c.id !== msg.clip.id)].slice(0, 50));
+              if (msg.clip && typeof msg.clip.content === 'string') {
+                const dec = await decryptText(msg.clip.content, e2eeKeyRef.current);
+                if (dec.ok) {
+                  const cleanClip: ClipItem = { ...msg.clip, content: dec.text };
+                  setHistory((prev) =>
+                    [cleanClip, ...prev.filter((c) => c.id !== cleanClip.id && c.content.trim() !== dec.text.trim())].slice(0, 50)
+                  );
+                }
               }
             } else if (msg.type === 'presence') {
               if (msg.clients && Array.isArray(msg.clients)) {
@@ -522,6 +875,8 @@ export default function App() {
           if (!isMounted) return;
           setIsConnected(false);
           if (heartbeatInterval) clearInterval(heartbeatInterval);
+          // Do not auto-retry if blocked by wrong PIN / lockout / host kick
+          if (suppressReconnectRef.current) return;
           reconnectTimeoutRef.current = setTimeout(() => {
             connectWs();
           }, 3000);
@@ -543,37 +898,39 @@ export default function App() {
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (wsRef.current) wsRef.current.close();
     };
-  }, [sessionId, deviceId, deviceInfo.name, currentPlatform, soundEnabled, wsRetryTrigger, lanIp, lanPort, isMobile, pin]);
+  }, [sessionId, deviceId, deviceInfo.name, currentPlatform, soundEnabled, wsRetryTrigger, lanIp, lanPort, isMobile, pin, remotePcTarget, isElectron, encryptForWire, decryptHistoryList, showToast]);
 
-  // Live Instant Typing Sync with monotonic revision bump
+  // Live Instant Typing Sync with monotonic revision bump & optional AES-256-GCM E2EE
   const handleTextChange = (newContent: string) => {
     const nextRev = (note.rev || 0) + 1;
+    const now = Date.now();
 
     setNote((prev) => ({
       ...prev,
       content: newContent,
       rev: nextRev,
-      updatedAt: Date.now(),
+      updatedAt: now,
       updatedBy: deviceInfo.name,
     }));
 
-    const payload = {
-      type: 'text:update',
-      sessionId,
-      content: newContent,
-      rev: nextRev,
-      deviceId,
-      deviceName: deviceInfo.name,
-      updatedAt: Date.now(),
-    };
-
-    if ((window as any).electronAPI?.broadcast) {
-      (window as any).electronAPI.broadcast(payload);
-    }
-
     // Instant keystroke broadcast (50ms debounce for ultra-responsive live sync)
     if (textDebounceRef.current) clearTimeout(textDebounceRef.current);
-    textDebounceRef.current = setTimeout(() => {
+    textDebounceRef.current = setTimeout(async () => {
+      const wireContent = await encryptForWire(newContent);
+      const payload = {
+        type: 'text:update',
+        sessionId,
+        content: wireContent,
+        rev: nextRev,
+        deviceId,
+        deviceName: deviceInfo.name,
+        updatedAt: now,
+      };
+
+      if (!remotePcTargetRef.current && (window as any).electronAPI?.broadcast) {
+        (window as any).electronAPI.broadcast(payload);
+      }
+
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify(payload));
       }
@@ -606,7 +963,7 @@ export default function App() {
     }
   };
 
-  // Explicit Save to History (manual bookmark or trigger)
+  // Explicit Save to History (encrypts wire clip when E2EE is active)
   const handleSaveToHistory = (content: string) => {
     const trimmed = content.trim();
     if (!trimmed) return;
@@ -622,15 +979,17 @@ export default function App() {
 
     setHistory((prev) => [newClip, ...prev.filter((c) => c.content !== trimmed)].slice(0, 50));
 
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'history:add',
-          sessionId,
-          clip: newClip,
-        })
-      );
-    }
+    encryptForWire(trimmed).then((wireContent) => {
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'history:add',
+            sessionId,
+            clip: { ...newClip, content: wireContent },
+          })
+        );
+      }
+    });
     showToast('Saved to history', 'success');
   };
 
@@ -650,12 +1009,14 @@ export default function App() {
     });
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      // Never leak plaintext content to server when E2EE is active (tombstone uses clipId)
+      const shouldSendContent = !e2eeEnabledRef.current || isEncryptedPayload(clipContent);
       wsRef.current.send(
         JSON.stringify({
           type: 'clip:delete',
           sessionId,
           clipId,
-          clipContent,
+          ...(shouldSendContent && clipContent ? { clipContent } : {}),
         })
       );
     }
@@ -713,7 +1074,7 @@ export default function App() {
       wsRef.current.send(
         JSON.stringify({
           type: 'text:update',
-          sessionId: 'DEFAULT',
+          sessionId,
           content: '',
           rev: freshNote.rev,
           deviceId,
@@ -727,6 +1088,7 @@ export default function App() {
   // PIN Management
   const handlePinSubmit = (enteredPin: string) => {
     const clean = enteredPin.trim();
+    suppressReconnectRef.current = false;
     setPin(clean);
     safeStorageSet('clipsync_pin', clean);
     setIsPinModalOpen(false);
@@ -736,7 +1098,7 @@ export default function App() {
   };
 
   const handleRegeneratePin = async () => {
-    if ((window as any).electronAPI?.regeneratePin) {
+    if (!remotePcTarget && (window as any).electronAPI?.regeneratePin) {
       const newPin = await (window as any).electronAPI.regeneratePin();
       if (newPin) {
         setPin(newPin);
@@ -744,7 +1106,7 @@ export default function App() {
         showToast(`New PIN: ${newPin}`, 'success');
       }
     } else {
-      const newPin = String(Math.floor(1000 + Math.random() * 9000));
+      const newPin = generateSecurePinBrowser();
       setPin(newPin);
       safeStorageSet('clipsync_pin', newPin);
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -754,35 +1116,250 @@ export default function App() {
     }
   };
 
-  // Parse QR / Manual Connect String (extracts IP, port, room, and PIN)
+  // E2EE Management
+  const handleToggleE2ee = () => {
+    if (!isWebCryptoAvailable()) {
+      showToast('E2EE requires HTTPS or native app', 'info');
+      return;
+    }
+    const next = !e2eeEnabled;
+    if (next && !e2eeKey.trim()) {
+      try {
+        const fresh = generateE2eeKey();
+        setE2eeKey(fresh);
+        safeStorageSet('clipsync_e2ee_key', fresh);
+      } catch {
+        return;
+      }
+    }
+    setE2eeEnabled(next);
+    safeStorageSet('clipsync_e2ee_enabled', String(next));
+    showToast(next ? 'End-to-end encryption ON' : 'End-to-end encryption OFF', 'info');
+  };
+
+  const handleRegenerateE2eeKey = () => {
+    if (!isWebCryptoAvailable()) return;
+    try {
+      const fresh = generateE2eeKey();
+      setE2eeKey(fresh);
+      safeStorageSet('clipsync_e2ee_key', fresh);
+      setE2eeEnabled(true);
+      safeStorageSet('clipsync_e2ee_enabled', 'true');
+      showToast('New E2EE key — re-scan QR on paired devices', 'success');
+    } catch {}
+  };
+
+  // Revoke / Disconnect a specific remote device (Host only)
+  const handleKickDevice = async (targetDeviceId: string, deviceName?: string) => {
+    if (!remotePcTarget && (window as any).electronAPI?.kickDevice) {
+      await (window as any).electronAPI.kickDevice(targetDeviceId);
+    } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'device:kick', targetDeviceId }));
+    }
+    setConnectedDevices((prev) => prev.filter((d) => d.deviceId !== targetDeviceId));
+    showToast(`Disconnected ${deviceName || 'device'}`, 'info');
+  };
+
+  // Create a fresh isolated private room (rotates room ID, PIN, and E2EE key)
+  const handleRegenerateRoom = () => {
+    const freshRoom = generateSecureRoomId();
+    const freshPin = generateSecurePinBrowser();
+    suppressReconnectRef.current = false;
+    setRemotePcTarget(null);
+    try {
+      localStorage.removeItem('clipsync_remote_target');
+    } catch {}
+    if (isHostedHttpsBrowser()) {
+      const hostedPort = window.location.port ? parseInt(window.location.port, 10) : 443;
+      setLanIp(window.location.hostname);
+      safeStorageSet('clipsync_lan_ip', window.location.hostname);
+      setLanPort(hostedPort);
+      safeStorageSet('clipsync_lan_port', String(hostedPort));
+    }
+    setSessionId(freshRoom);
+    safeStorageSet('clipsync_room', freshRoom);
+    setPin(freshPin);
+    safeStorageSet('clipsync_pin', freshPin);
+    if (isWebCryptoAvailable()) {
+      try {
+        const freshKey = generateE2eeKey();
+        setE2eeKey(freshKey);
+        safeStorageSet('clipsync_e2ee_key', freshKey);
+        setE2eeEnabled(true);
+        safeStorageSet('clipsync_e2ee_enabled', 'true');
+      } catch {}
+    }
+    if (typeof window !== 'undefined' && window.history?.replaceState) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('room');
+        window.history.replaceState({}, document.title, url.pathname + url.search);
+      } catch {}
+    }
+    setConnectedDevices([]);
+    setWsRetryTrigger((prev) => prev + 1);
+    showToast(`New room: ${freshRoom}`, 'success');
+  };
+
+  // Windows ↔ Windows / Hosted Invite Link: Join another PC or remote HTTPS room
+  const handleJoinRemotePc = (
+    targetAddress: string,
+    targetPin: string,
+    targetKey?: string,
+    targetRoom?: string
+  ) => {
+    const cleanAddr = targetAddress.trim();
+    if (!cleanAddr) return;
+    let host = cleanAddr;
+    let port = 8432;
+    let resolvedPin = (targetPin || '').trim();
+    let resolvedKey = typeof targetKey === 'string' ? targetKey.trim() : '';
+    let resolvedRoom = typeof targetRoom === 'string' ? sanitizeRoomId(targetRoom) : '';
+
+    if (/^(https?|wss?):\/\//i.test(cleanAddr)) {
+      try {
+        const httpLike = cleanAddr.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+        const u = new URL(httpLike);
+        const isSecure = u.protocol === 'https:';
+        host = `${u.protocol}//${u.host}`;
+        port = u.port ? parseInt(u.port, 10) : isSecure ? 443 : 80;
+
+        const urlRoom = sanitizeRoomId(u.searchParams.get('room') || '');
+        const urlPin = (u.searchParams.get('pin') || '').trim();
+        const urlKey = extractKeyFromUrl(cleanAddr);
+        if (!resolvedRoom && urlRoom) resolvedRoom = urlRoom;
+        if (!resolvedPin && urlPin) resolvedPin = urlPin;
+        if (!resolvedKey && urlKey) resolvedKey = urlKey;
+      } catch {}
+    } else if (cleanAddr.includes(':')) {
+      const [h, p] = cleanAddr.split(':');
+      host = h.trim();
+      const parsedPort = parseInt(p.trim(), 10);
+      if (!isNaN(parsedPort)) port = parsedPort;
+    }
+
+    const nextTarget = { host, port };
+    suppressReconnectRef.current = false;
+    setRemotePcTarget(nextTarget);
+    safeStorageSet('clipsync_remote_target', JSON.stringify(nextTarget));
+
+    if (resolvedRoom) {
+      setSessionId(resolvedRoom);
+      safeStorageSet('clipsync_room', resolvedRoom);
+    }
+    if (resolvedPin) {
+      setPin(resolvedPin);
+      safeStorageSet('clipsync_pin', resolvedPin);
+    }
+    if (resolvedKey) {
+      setE2eeKey(resolvedKey);
+      safeStorageSet('clipsync_e2ee_key', resolvedKey);
+      if (isWebCryptoAvailable()) {
+        setE2eeEnabled(true);
+        safeStorageSet('clipsync_e2ee_enabled', 'true');
+      }
+    }
+    setWsRetryTrigger((prev) => prev + 1);
+    showToast(`Joining ${resolvedRoom ? `room ${resolvedRoom}` : host}...`, 'info');
+  };
+
+  // Return Windows PC (or hosted browser) from Client Mode back to its own Host Mode
+  const handleReturnToLocalHost = async () => {
+    suppressReconnectRef.current = false;
+    setRemotePcTarget(null);
+    try {
+      localStorage.removeItem('clipsync_remote_target');
+    } catch {}
+    if ((window as any).electronAPI?.getLocalInfo) {
+      setSessionId('DEFAULT');
+      safeStorageSet('clipsync_room', 'DEFAULT');
+      try {
+        const info = await (window as any).electronAPI.getLocalInfo();
+        if (info?.pin) {
+          setPin(info.pin);
+          safeStorageSet('clipsync_pin', info.pin);
+        }
+        if (info?.port) {
+          setLanPort(info.port);
+          safeStorageSet('clipsync_lan_port', String(info.port));
+        }
+      } catch {}
+    } else if (isHostedHttpsBrowser()) {
+      const hostedPort = window.location.port ? parseInt(window.location.port, 10) : 443;
+      setLanIp(window.location.hostname);
+      safeStorageSet('clipsync_lan_ip', window.location.hostname);
+      setLanPort(hostedPort);
+      safeStorageSet('clipsync_lan_port', String(hostedPort));
+      if (sessionId === 'DEFAULT') {
+        const freshRoom = generateSecureRoomId();
+        setSessionId(freshRoom);
+        safeStorageSet('clipsync_room', freshRoom);
+      }
+    }
+    setWsRetryTrigger((prev) => prev + 1);
+    showToast('Switched back to Host', 'success');
+  };
+
+  // Parse QR / Manual Connect String (extracts IP/HTTPS origin, port, room, PIN, and #k= E2EE key)
   const handleQrScanSuccess = (scannedText: string) => {
     try {
-      if (scannedText.startsWith('http://') || scannedText.startsWith('https://')) {
-        const url = new URL(scannedText);
-        const host = url.searchParams.get('host') || url.hostname;
-        const port = url.searchParams.get('port') || url.port;
-        const room = url.searchParams.get('room');
-        const scannedPin = url.searchParams.get('pin');
+      const trimmed = scannedText.trim();
+      if (/^(https?|wss?):\/\//i.test(trimmed)) {
+        const httpLike = trimmed.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+        const url = new URL(httpLike);
+        const isHttps = url.protocol === 'https:';
+        const explicitHost = (url.searchParams.get('host') || '').trim();
+        const explicitPort = (url.searchParams.get('port') || '').trim();
+
+        const host = isHttps
+          ? /^https?:\/\//i.test(explicitHost)
+            ? explicitHost
+            : url.origin
+          : explicitHost || url.hostname;
+
+        const portStr = isHttps
+          ? url.port || (explicitPort && explicitPort !== '8432' ? explicitPort : '443')
+          : explicitPort || url.port || '8432';
+
+        const room = sanitizeRoomId(url.searchParams.get('room') || '');
+        const scannedPin = (url.searchParams.get('pin') || '').trim();
+        const scannedKey = extractKeyFromUrl(trimmed);
+
+        if (isElectron) {
+          handleJoinRemotePc(trimmed, scannedPin, scannedKey || undefined, room || undefined);
+          return;
+        }
 
         if (host) {
           setLanIp(host);
           safeStorageSet('clipsync_lan_ip', host);
         }
-        if (port) {
-          const p = parseInt(port, 10);
-          setLanPort(p);
-          safeStorageSet('clipsync_lan_port', p.toString());
+        const parsedPort = parseInt(portStr, 10);
+        if (!isNaN(parsedPort)) {
+          setLanPort(parsedPort);
+          safeStorageSet('clipsync_lan_port', parsedPort.toString());
         }
         if (room) {
-          setSessionId(room.toUpperCase());
-          safeStorageSet('clipsync_room', room.toUpperCase());
+          setSessionId(room);
+          safeStorageSet('clipsync_room', room);
+        } else if (!isHttps) {
+          setSessionId('DEFAULT');
+          safeStorageSet('clipsync_room', 'DEFAULT');
         }
         if (scannedPin) {
-          setPin(scannedPin.trim());
-          safeStorageSet('clipsync_pin', scannedPin.trim());
+          setPin(scannedPin);
+          safeStorageSet('clipsync_pin', scannedPin);
         }
-      } else if (scannedText.includes(':')) {
-        const [ip, portStr] = scannedText.split(':');
+        if (scannedKey) {
+          setE2eeKey(scannedKey);
+          safeStorageSet('clipsync_e2ee_key', scannedKey);
+          if (isWebCryptoAvailable()) {
+            setE2eeEnabled(true);
+            safeStorageSet('clipsync_e2ee_enabled', 'true');
+          }
+        }
+      } else if (trimmed.includes(':')) {
+        const [ip, portStr] = trimmed.split(':');
         if (ip) {
           setLanIp(ip.trim());
           safeStorageSet('clipsync_lan_ip', ip.trim());
@@ -795,18 +1372,96 @@ export default function App() {
           }
         }
       } else {
-        setSessionId(scannedText.toUpperCase());
-        safeStorageSet('clipsync_room', scannedText.toUpperCase());
+        setLanIp(trimmed);
+        safeStorageSet('clipsync_lan_ip', trimmed);
       }
 
+      suppressReconnectRef.current = false;
       setNeedsPairing(false);
       setWsRetryTrigger((prev) => prev + 1);
-      showToast('Connecting to PC...', 'success');
+      showToast('Connecting securely...', 'success');
     } catch (e) {
       console.error(e);
       showToast('Pairing info saved', 'success');
     }
   };
+
+  // Resolve authoritative Electron app version when running as desktop .exe
+  useEffect(() => {
+    if (IS_PLAY_STORE_BUILD) return;
+    const api = (window as any).electronAPI;
+    if (api?.getAppVersion) {
+      api
+        .getAppVersion()
+        .then((v: unknown) => {
+          if (typeof v === 'string' && v.trim()) {
+            setAppVersion(v.trim().replace(/^v/i, ''));
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  // Silent startup update check (Windows PC & direct GitHub APK only; stays silent when offline)
+  useEffect(() => {
+    if (IS_PLAY_STORE_BUILD) return;
+    const isCapacitorEnv =
+      typeof window !== 'undefined' &&
+      Boolean((window as any).Capacitor?.isNativePlatform?.() || (window as any).Capacitor);
+    if (!isElectron && !isCapacitorEnv) return;
+    if (!getConfiguredGitHubRepo()) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const result = await checkForGitHubUpdate(currentPlatform, undefined, appVersion);
+      if (cancelled) return;
+      if (result.status === 'update-available' && !result.release.isSkipped) {
+        setAvailableUpdate(result.release);
+        setIsUpdateModalOpen(true);
+      }
+    }, 3200);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [currentPlatform, isElectron, appVersion]);
+
+  // Manual "Check for Updates" — always surfaces newer releases even if previously skipped
+  const handleCheckForUpdates = useCallback(
+    async (repoOverride?: string): Promise<UpdateCheckResult> => {
+      if (IS_PLAY_STORE_BUILD) return { status: 'disabled' };
+      const result = await checkForGitHubUpdate(currentPlatform, repoOverride, appVersion);
+      if (result.status === 'update-available') {
+        setAvailableUpdate(result.release);
+        setIsUpdateModalOpen(true);
+      }
+      return result;
+    },
+    [currentPlatform, appVersion]
+  );
+
+  const handleSkipUpdate = useCallback(
+    (version: string) => {
+      setSkippedVersion(version);
+      setSkippedVersionState(version);
+      setIsUpdateModalOpen(false);
+      showToast(`Skipped v${version} — check Setup anytime`, 'info');
+    },
+    [showToast]
+  );
+
+  const handleInstallUpdate = useCallback(
+    (release: UpdateReleaseInfo) => {
+      clearSkippedVersion();
+      setSkippedVersionState('');
+      if (isElectron && (window as any).electronAPI?.openExternal) {
+        (window as any).electronAPI.openExternal(release.downloadUrl);
+      }
+      showToast(`Downloading v${release.latestVersion}...`, 'success');
+    },
+    [isElectron, showToast]
+  );
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col font-sans select-none bg-[#1c1815] text-neutral-100">
@@ -904,7 +1559,7 @@ export default function App() {
         />
       )}
 
-      {/* Desktop: Displays the pairing QR code and Security PIN for the phone to scan */}
+      {/* Desktop: Displays pairing QR code (#k= E2EE key), PIN, E2EE controls, connected devices, and Join PC tab */}
       <LanDirectModal
         isOpen={isLanModalOpen}
         onClose={() => setIsLanModalOpen(false)}
@@ -921,8 +1576,19 @@ export default function App() {
           showToast(`PC IP switched to ${ip}`, 'info');
         }}
         onRegeneratePin={handleRegeneratePin}
+        onRegenerateRoom={isHostedHttpsBrowser() ? handleRegenerateRoom : undefined}
+        isHostedWeb={isHostedHttpsBrowser()}
         onOpenTroubleshoot={() => setIsTroubleshootOpen(true)}
         connectedClients={connectedDevices.length}
+        connectedDeviceList={connectedDevices}
+        onKickDevice={handleKickDevice}
+        e2eeEnabled={isE2eeActive}
+        e2eeKey={e2eeKey}
+        onToggleE2ee={handleToggleE2ee}
+        onRegenerateE2eeKey={handleRegenerateE2eeKey}
+        remotePcTarget={remotePcTarget}
+        onJoinRemotePc={handleJoinRemotePc}
+        onReturnToLocalHost={handleReturnToLocalHost}
       />
 
       {/* Android: Camera scanner that scans the PC QR code */}
@@ -946,10 +1612,18 @@ export default function App() {
       <TroubleshootModal
         isOpen={isTroubleshootOpen}
         onClose={() => setIsTroubleshootOpen(false)}
-        lanIp={lanIp}
-        lanPort={lanPort}
+        lanIp={remotePcTarget ? remotePcTarget.host : lanIp}
+        lanPort={remotePcTarget ? remotePcTarget.port : lanPort}
         pin={pin}
-        onUpdateTarget={(newIp, newPort, newPin) => {
+        e2eeKey={e2eeKey}
+        e2eeEnabled={isE2eeActive}
+        onUpdateTarget={(newIp, newPort, newPin, newKey) => {
+          suppressReconnectRef.current = false;
+          if (currentPlatform === 'windows' && isElectron && newIp !== lanIp && newIp !== '127.0.0.1') {
+            const hasScheme = /^(https?|wss?):\/\//i.test(newIp);
+            handleJoinRemotePc(hasScheme ? newIp : `${newIp}:${newPort}`, newPin, newKey);
+            return;
+          }
           setLanIp(newIp);
           safeStorageSet('clipsync_lan_ip', newIp);
           setLanPort(newPort);
@@ -958,16 +1632,48 @@ export default function App() {
             setPin(newPin);
             safeStorageSet('clipsync_pin', newPin);
           }
+          if (typeof newKey === 'string') {
+            const cleanKey = newKey.trim();
+            setE2eeKey(cleanKey);
+            safeStorageSet('clipsync_e2ee_key', cleanKey);
+            const enable = Boolean(cleanKey && isWebCryptoAvailable());
+            setE2eeEnabled(enable);
+            safeStorageSet('clipsync_e2ee_enabled', String(enable));
+          }
           setWsRetryTrigger((prev) => prev + 1);
           showToast('Network settings updated', 'success');
         }}
+        onOpenPrivacy={() => setIsPrivacyOpen(true)}
+        appVersion={appVersion}
+        skippedVersion={skippedVersion}
+        onCheckForUpdates={IS_PLAY_STORE_BUILD ? undefined : handleCheckForUpdates}
       />
 
       {/* Android: Permissions Checklist Modal */}
       <PermissionsModal
         isOpen={isPermissionsOpen}
         onClose={() => setIsPermissionsOpen(false)}
+        onOpenPrivacy={() => setIsPrivacyOpen(true)}
       />
+
+      {/* In-App Privacy Policy Modal */}
+      <PrivacyPolicyModal
+        isOpen={isPrivacyOpen}
+        onClose={() => setIsPrivacyOpen(false)}
+      />
+
+      {/* GitHub Releases Update Alert Modal (Windows PC & direct GitHub APK only) */}
+      {!IS_PLAY_STORE_BUILD && (
+        <UpdateModal
+          isOpen={isUpdateModalOpen}
+          release={availableUpdate}
+          platform={currentPlatform}
+          isElectron={isElectron}
+          onClose={() => setIsUpdateModalOpen(false)}
+          onSkipVersion={handleSkipUpdate}
+          onDownloadStart={handleInstallUpdate}
+        />
+      )}
     </div>
   );
 }
