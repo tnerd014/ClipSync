@@ -15,6 +15,7 @@ import {
   setConfiguredGitHubRepo,
   parseGitHubRepo,
 } from '../utils/updater';
+import { extractKeyFromUrl } from '../utils/crypto';
 
 interface TroubleshootModalProps {
   isOpen: boolean;
@@ -22,13 +23,52 @@ interface TroubleshootModalProps {
   lanIp: string;
   lanPort: number;
   pin: string;
+  sessionId?: string;
   e2eeKey?: string;
   e2eeEnabled?: boolean;
-  onUpdateTarget?: (ip: string, port: number, pin: string, e2eeKey?: string) => void;
+  onUpdateTarget?: (ip: string, port: number, pin: string, e2eeKey?: string, room?: string) => void;
   onOpenPrivacy?: () => void;
   appVersion?: string;
   skippedVersion?: string;
   onCheckForUpdates?: (repoOverride?: string) => Promise<UpdateCheckResult>;
+}
+
+function sanitizeRoom(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+}
+
+function tryParseInviteLink(raw: string): {
+  host: string;
+  port?: string;
+  room?: string;
+  pin?: string;
+  key?: string;
+} | null {
+  const trimmed = raw.trim();
+  if (!/^(https?|wss?):\/\//i.test(trimmed)) return null;
+  if (!trimmed.includes('?') && !trimmed.includes('#')) return null;
+  try {
+    const httpLike = trimmed.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+    const url = new URL(httpLike);
+    const isHttps = url.protocol === 'https:';
+    const explicitHost = (url.searchParams.get('host') || '').trim();
+    const explicitPort = (url.searchParams.get('port') || '').trim();
+    const host = isHttps
+      ? /^https?:\/\//i.test(explicitHost)
+        ? explicitHost
+        : url.origin
+      : explicitHost || url.hostname;
+    const port = isHttps
+      ? url.port || (explicitPort && explicitPort !== '8432' ? explicitPort : '443')
+      : explicitPort || url.port || '8432';
+    const room = sanitizeRoom(url.searchParams.get('room') || '') || undefined;
+    const pin = (url.searchParams.get('pin') || '').replace(/\D/g, '').slice(0, 4) || undefined;
+    const key = extractKeyFromUrl(trimmed) || undefined;
+    if (!room && !pin && !key && !explicitHost && !explicitPort) return null;
+    return { host, port, room, pin, key };
+  } catch {
+    return null;
+  }
 }
 
 function buildHealthCheckUrl(rawHost: string, rawPort: string): string | null {
@@ -59,6 +99,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   lanIp,
   lanPort,
   pin,
+  sessionId = 'DEFAULT',
   e2eeKey = '',
   e2eeEnabled = false,
   onUpdateTarget,
@@ -70,6 +111,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [editIp, setEditIp] = useState(lanIp);
   const [editPort, setEditPort] = useState(String(lanPort));
+  const [editRoom, setEditRoom] = useState(sessionId !== 'DEFAULT' ? sessionId : '');
   const [editPin, setEditPin] = useState(pin);
   const [editKey, setEditKey] = useState(e2eeKey);
   const [showKey, setShowKey] = useState(false);
@@ -86,6 +128,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     if (isOpen) {
       setEditIp(lanIp);
       setEditPort(String(lanPort));
+      setEditRoom(sessionId && sessionId !== 'DEFAULT' ? sessionId : '');
       setEditPin(pin);
       setEditKey(e2eeKey);
       setShowKey(false);
@@ -98,11 +141,25 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
         setShowRepoInput(false);
       }
     }
-  }, [isOpen, lanIp, lanPort, pin, e2eeKey]);
+  }, [isOpen, lanIp, lanPort, pin, sessionId, e2eeKey]);
 
   if (!isOpen) return null;
 
   const isUrlMode = /^(https?|wss?):\/\//i.test(editIp.trim());
+  const showRoomField = isUrlMode || Boolean(editRoom.trim());
+
+  const handleAddressChange = (val: string) => {
+    const parsed = tryParseInviteLink(val);
+    if (parsed) {
+      setEditIp(parsed.host);
+      if (parsed.port) setEditPort(parsed.port);
+      setEditRoom(parsed.room || '');
+      if (parsed.pin) setEditPin(parsed.pin);
+      if (parsed.key) setEditKey(parsed.key);
+      return;
+    }
+    setEditIp(val);
+  };
 
   const runNetworkDiagnostic = async () => {
     const healthUrl = buildHealthCheckUrl(editIp, editPort);
@@ -129,10 +186,14 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     if (onUpdateTarget) {
-      const cleanIp = editIp.trim();
+      const parsed = tryParseInviteLink(editIp);
+      const cleanIp = parsed ? parsed.host : editIp.trim();
       const defaultPort = /^(https|wss):\/\//i.test(cleanIp) ? 443 : 8432;
-      const cleanPort = parseInt(editPort.trim(), 10) || defaultPort;
-      onUpdateTarget(cleanIp, cleanPort, editPin.trim(), editKey.trim());
+      const cleanPort = parseInt((parsed?.port || editPort).trim(), 10) || defaultPort;
+      const cleanPin = (parsed?.pin || editPin).trim();
+      const cleanKey = (parsed?.key !== undefined ? parsed.key : editKey).trim();
+      const cleanRoom = sanitizeRoom(parsed?.room !== undefined ? parsed.room : editRoom);
+      onUpdateTarget(cleanIp, cleanPort, cleanPin, cleanKey, cleanRoom);
       onClose();
     }
   };
@@ -199,8 +260,8 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
             <input
               type="text"
               value={editIp}
-              onChange={(e) => setEditIp(e.target.value)}
-              placeholder="IP or https://"
+              onChange={(e) => handleAddressChange(e.target.value)}
+              placeholder="IP, https://, or link"
               autoComplete="off"
               spellCheck={false}
               className="col-span-2 px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
@@ -214,6 +275,18 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
               className="col-span-1 px-2 py-1.5 bg-white/[0.07] disabled:opacity-40 rounded-xl font-mono text-[11px] text-white text-center outline-none placeholder:text-neutral-500"
             />
           </div>
+
+          {showRoomField && (
+            <input
+              type="text"
+              value={editRoom}
+              onChange={(e) => setEditRoom(sanitizeRoom(e.target.value))}
+              placeholder="Room ID (for hosted https://)"
+              autoComplete="off"
+              spellCheck={false}
+              className="w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white tracking-wider uppercase outline-none placeholder:text-neutral-500 placeholder:normal-case placeholder:tracking-normal"
+            />
+          )}
 
           <div className="flex items-center gap-1.5">
             <input

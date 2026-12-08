@@ -225,9 +225,11 @@ jobs:
             - **Android Mobile**: `NoteJotter-Android.apk` (for Play Store uploads, download the signed `.aab` artifact from the Actions run)
 
             #### Highlights:
+            - Direct peer-to-peer file streaming (zero server storage, DTLS + AES-256-GCM chunk & filename encryption)
+            - Native Android chunked saving directly into `Downloads/NoteJotter` (no extra storage permissions)
             - End-to-end encrypted (AES-256-GCM) live note and clipboard sync
-            - Instant QR code pairing with unique private rooms for hosted HTTPS sessions
-            - PIN protection with brute-force lockout and host device controls
+            - Instant QR code pairing, full invite-link auto-fill, and unique private rooms for hosted HTTPS sessions
+            - PIN protection with IP + per-room brute-force lockout and host device controls
             - Works offline for local note-taking and local LAN sync
           files: release-files/*
           draft: false

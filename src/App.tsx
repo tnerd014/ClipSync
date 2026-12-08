@@ -15,7 +15,8 @@ import {
   extractKeyFromUrl,
   extractKeyFromCurrentWindow,
 } from './utils/crypto';
-import { NoteState, ClipItem, ConnectedDevice, StickyColor } from './types';
+import { NoteState, ClipItem, ConnectedDevice, StickyColor, SharedFileOffer, FileTransferProgress } from './types';
+import { P2pFileManager, isWebRtcSupported, sanitizeFilename } from './utils/p2pFiles';
 import { AndroidApp } from './platforms/AndroidApp';
 import { WindowsApp } from './platforms/WindowsApp';
 import { LanDirectModal } from './components/LanDirectModal';
@@ -365,7 +366,7 @@ export default function App() {
       color: 'yellow',
       fontSize: 'base',
       updatedAt: Date.now(),
-      updatedBy: 'ClipSync',
+      updatedBy: 'NoteJotter',
       rev: 1,
     };
   });
@@ -422,6 +423,14 @@ export default function App() {
   const e2eeEnabledRef = useRef<boolean>(e2eeEnabled);
   const remotePcTargetRef = useRef<{ host: string; port: number } | null>(remotePcTarget);
 
+  // Direct Peer-to-Peer (WebRTC DataChannel) File Streaming State — zero server storage
+  const [sharedFiles, setSharedFiles] = useState<SharedFileOffer[]>([]);
+  const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgress>>({});
+  const p2pManagerRef = useRef<P2pFileManager | null>(null);
+  const localOffersRef = useRef<SharedFileOffer[]>([]);
+  const lastWireFilesRef = useRef<any[]>([]);
+  const roomScopeRef = useRef<string>('');
+
   useEffect(() => {
     e2eeKeyRef.current = e2eeKey;
     decryptWarnedRef.current = false;
@@ -474,6 +483,254 @@ export default function App() {
     setTimeout(() => {
       setStatusToast((prev) => (prev?.message === message ? null : prev));
     }, 2500);
+  }, []);
+
+  const decryptFileOffers = useCallback(
+    async (rawFiles: any[]): Promise<SharedFileOffer[]> => {
+      const secret = e2eeKeyRef.current;
+      const result: SharedFileOffer[] = [];
+      for (const f of rawFiles) {
+        if (!f || typeof f.id !== 'string' || typeof f.name !== 'string') continue;
+        const isLocal = f.senderDeviceId === deviceId;
+        if (isLocal) {
+          const existingLocal = localOffersRef.current.find((l) => l.id === f.id);
+          if (existingLocal) {
+            result.push(existingLocal);
+            continue;
+          }
+          if (!p2pManagerRef.current?.hasLocalFile(f.id)) {
+            continue;
+          }
+        }
+        const dec = await decryptText(String(f.name || ''), secret);
+        const displayName = dec.ok ? sanitizeFilename(dec.text) : 'Encrypted file';
+        result.push({
+          id: f.id,
+          name: displayName,
+          size: Number.isFinite(Number(f.size)) ? Math.max(0, Number(f.size)) : 0,
+          mime: typeof f.mime === 'string' ? f.mime : 'application/octet-stream',
+          senderDeviceId: String(f.senderDeviceId || ''),
+          senderDeviceName: String(f.senderDeviceName || 'Paired device'),
+          createdAt: Number(f.createdAt) || Date.now(),
+          encrypted: Boolean(f.encrypted || dec.wasEncrypted),
+          isLocal,
+        });
+      }
+      return result;
+    },
+    [deviceId]
+  );
+
+  // Initialize & keep WebRTC P2P file streaming callbacks fresh
+  useEffect(() => {
+    const callbacks = {
+      sendSignal: (targetDeviceId: string, transferId: string, signal: any) => {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'rtc:signal',
+              targetDeviceId,
+              transferId,
+              signal,
+            })
+          );
+        }
+      },
+      sendRequest: (targetDeviceId: string, fileId: string, transferId: string) => {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'file:request',
+              targetDeviceId,
+              fileId,
+              transferId,
+            })
+          );
+        }
+      },
+      getE2eeSecret: () => ({
+        enabled: Boolean(e2eeEnabledRef.current && isWebCryptoAvailable()),
+        key: e2eeKeyRef.current,
+      }),
+      onProgress: (progress: FileTransferProgress) => {
+        setFileTransfers((prev) => ({
+          ...prev,
+          [progress.fileId]: progress,
+        }));
+      },
+      onNotify: (message: string, tone: 'success' | 'info') => {
+        showToast(message, tone);
+      },
+    };
+
+    if (!p2pManagerRef.current) {
+      p2pManagerRef.current = new P2pFileManager(callbacks);
+    } else {
+      p2pManagerRef.current.updateCallbacks(callbacks);
+    }
+  }, [showToast]);
+
+  // Destroy any active WebRTC connections on unmount
+  useEffect(() => {
+    return () => {
+      p2pManagerRef.current?.clearAll();
+    };
+  }, []);
+
+  // Re-decrypt visible file offer names immediately when user updates the E2EE key
+  useEffect(() => {
+    if (lastWireFilesRef.current.length === 0) return;
+    let active = true;
+    decryptFileOffers(lastWireFilesRef.current).then((decoded) => {
+      if (active) setSharedFiles(decoded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [e2eeKey, decryptFileOffers]);
+
+  // Clear active P2P offers and cancel transfers when switching rooms / remote host
+  useEffect(() => {
+    const scope = `${sessionId}|${remotePcTarget ? `${remotePcTarget.host}:${remotePcTarget.port}` : 'local'}`;
+    if (roomScopeRef.current && roomScopeRef.current !== scope) {
+      p2pManagerRef.current?.clearAll();
+      localOffersRef.current = [];
+      lastWireFilesRef.current = [];
+      setSharedFiles([]);
+      setFileTransfers({});
+    }
+    roomScopeRef.current = scope;
+  }, [sessionId, remotePcTarget]);
+
+  const handleAttachFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      if (!isWebRtcSupported()) {
+        showToast('Direct P2P file sharing is unsupported in this browser', 'info');
+        return;
+      }
+      const picked = Array.from(fileList || []).filter((f): f is File => Boolean(f));
+      if (picked.length === 0) return;
+
+      const MAX_OFFERS = 12;
+      const MAX_FILE_BYTES = 10 * 1024 * 1024 * 1024;
+      const availableSlots = Math.max(0, MAX_OFFERS - sharedFiles.length);
+      if (availableSlots === 0) {
+        showToast('Max 12 files attached at once — remove one first', 'info');
+        return;
+      }
+
+      const toAdd = picked.slice(0, availableSlots);
+      const encrypted = Boolean(
+        e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable()
+      );
+      const addedOffers: SharedFileOffer[] = [];
+      let skippedTooLarge = 0;
+
+      for (const file of toAdd) {
+        if (file.size > MAX_FILE_BYTES) {
+          skippedTooLarge += 1;
+          continue;
+        }
+        const safeName = sanitizeFilename(file.name);
+        let id = `file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+          const bytes = new Uint8Array(6);
+          window.crypto.getRandomValues(bytes);
+          id =
+            'file-' +
+            Array.from(bytes)
+              .map((b) => b.toString(16).padStart(2, '0'))
+              .join('');
+        }
+
+        const offer: SharedFileOffer = {
+          id,
+          name: safeName,
+          size: file.size,
+          mime: file.type || 'application/octet-stream',
+          senderDeviceId: deviceId,
+          senderDeviceName: deviceInfo.name,
+          createdAt: Date.now(),
+          encrypted,
+          isLocal: true,
+        };
+
+        p2pManagerRef.current?.registerLocalFile(id, file);
+        addedOffers.push(offer);
+
+        const wireName = await encryptForWire(safeName);
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'file:offer',
+              file: {
+                id: offer.id,
+                name: wireName,
+                size: offer.size,
+                mime: offer.mime,
+                encrypted: offer.encrypted,
+              },
+            })
+          );
+        }
+      }
+
+      if (addedOffers.length > 0) {
+        localOffersRef.current = [...addedOffers, ...localOffersRef.current].slice(0, MAX_OFFERS);
+        setSharedFiles((prev) => {
+          const addedIds = new Set(addedOffers.map((o) => o.id));
+          return [...addedOffers, ...prev.filter((f) => !addedIds.has(f.id))].slice(0, MAX_OFFERS);
+        });
+
+        const wsOpen = Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
+        if (!wsOpen) {
+          showToast('Keep app open — file will appear once connected', 'info');
+        } else if (addedOffers.length === 1) {
+          showToast(`Attached ${addedOffers[0].name} — ready to stream`, 'success');
+        } else {
+          showToast(`Attached ${addedOffers.length} files — ready to stream`, 'success');
+        }
+      } else if (skippedTooLarge > 0) {
+        showToast('File exceeds 10 GB transfer limit', 'info');
+      }
+    },
+    [deviceId, deviceInfo.name, encryptForWire, sharedFiles.length, showToast]
+  );
+
+  const handleRemoveFile = useCallback((fileId: string) => {
+    p2pManagerRef.current?.unregisterLocalFile(fileId);
+    localOffersRef.current = localOffersRef.current.filter((f) => f.id !== fileId);
+    lastWireFilesRef.current = lastWireFilesRef.current.filter((f) => f?.id !== fileId);
+    setSharedFiles((prev) => prev.filter((f) => f.id !== fileId));
+    setFileTransfers((prev) => {
+      if (!(fileId in prev)) return prev;
+      const next = { ...prev };
+      delete next[fileId];
+      return next;
+    });
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'file:remove', fileId }));
+    }
+  }, []);
+
+  const handleDownloadFile = useCallback(
+    (offer: SharedFileOffer) => {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        showToast('Connect to room first to download', 'info');
+        return;
+      }
+      p2pManagerRef.current?.requestDownload(
+        offer.id,
+        offer.name,
+        offer.size,
+        offer.senderDeviceId
+      );
+    },
+    [showToast]
+  );
+
+  const handleCancelTransfer = useCallback((transferId: string) => {
+    p2pManagerRef.current?.cancelTransfer(transferId);
   }, []);
 
   // Persist note changes safely
@@ -715,6 +972,29 @@ export default function App() {
             })
           );
 
+          // Re-announce any local files still held open in this tab after a reconnect
+          if (localOffersRef.current.length > 0 && p2pManagerRef.current) {
+            for (const offer of localOffersRef.current) {
+              if (!p2pManagerRef.current.hasLocalFile(offer.id)) continue;
+              const wireName = await encryptForWire(offer.name);
+              if (ws.readyState !== WebSocket.OPEN) break;
+              ws.send(
+                JSON.stringify({
+                  type: 'file:offer',
+                  file: {
+                    id: offer.id,
+                    name: wireName,
+                    size: offer.size,
+                    mime: offer.mime,
+                    encrypted: Boolean(
+                      e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable()
+                    ),
+                  },
+                })
+              );
+            }
+          }
+
           // 10-Second Keep-Alive Heartbeat for half-open socket detection
           if (heartbeatInterval) clearInterval(heartbeatInterval);
           heartbeatInterval = setInterval(() => {
@@ -781,6 +1061,15 @@ export default function App() {
               if (msg.clients && Array.isArray(msg.clients)) {
                 const remoteOnly = msg.clients.filter((c: any) => c.deviceId !== deviceId);
                 setConnectedDevices(remoteOnly);
+              }
+              if (Array.isArray(msg.files)) {
+                lastWireFilesRef.current = msg.files;
+                const decoded = await decryptFileOffers(msg.files);
+                const decodedIds = new Set(decoded.map((f) => f.id));
+                const pendingLocals = localOffersRef.current.filter(
+                  (l) => !decodedIds.has(l.id) && p2pManagerRef.current?.hasLocalFile(l.id)
+                );
+                setSharedFiles([...pendingLocals, ...decoded]);
               }
               if (missingKey) {
                 showToast('Encrypted session — scan QR or enter E2EE key in Setup', 'info');
@@ -860,6 +1149,37 @@ export default function App() {
                 showToast(`${msg.deviceName} connected`, 'success');
                 triggerHaptic();
               }
+            } else if (msg.type === 'file:sync') {
+              if (Array.isArray(msg.files)) {
+                lastWireFilesRef.current = msg.files;
+                const decoded = await decryptFileOffers(msg.files);
+                setSharedFiles(decoded);
+              }
+            } else if (msg.type === 'file:request') {
+              if (
+                typeof msg.fileId === 'string' &&
+                typeof msg.transferId === 'string' &&
+                typeof msg.fromDeviceId === 'string'
+              ) {
+                p2pManagerRef.current?.handleIncomingRequest(
+                  msg.fileId,
+                  msg.transferId,
+                  msg.fromDeviceId
+                );
+              }
+            } else if (msg.type === 'rtc:signal') {
+              if (
+                typeof msg.transferId === 'string' &&
+                typeof msg.fromDeviceId === 'string' &&
+                msg.signal &&
+                typeof msg.signal === 'object'
+              ) {
+                p2pManagerRef.current?.handleIncomingSignal(
+                  msg.transferId,
+                  msg.fromDeviceId,
+                  msg.signal
+                );
+              }
             } else if (msg.type === 'ping:notify') {
               playPingChime(soundEnabled);
               triggerHaptic();
@@ -898,7 +1218,7 @@ export default function App() {
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (wsRef.current) wsRef.current.close();
     };
-  }, [sessionId, deviceId, deviceInfo.name, currentPlatform, soundEnabled, wsRetryTrigger, lanIp, lanPort, isMobile, pin, remotePcTarget, isElectron, encryptForWire, decryptHistoryList, showToast]);
+  }, [sessionId, deviceId, deviceInfo.name, currentPlatform, soundEnabled, wsRetryTrigger, lanIp, lanPort, isMobile, pin, remotePcTarget, isElectron, encryptForWire, decryptHistoryList, decryptFileOffers, showToast]);
 
   // Live Instant Typing Sync with monotonic revision bump & optional AES-256-GCM E2EE
   const handleTextChange = (newContent: string) => {
@@ -1342,7 +1662,7 @@ export default function App() {
         if (room) {
           setSessionId(room);
           safeStorageSet('clipsync_room', room);
-        } else if (!isHttps) {
+        } else {
           setSessionId('DEFAULT');
           safeStorageSet('clipsync_room', 'DEFAULT');
         }
@@ -1534,6 +1854,12 @@ export default function App() {
           onOpenTroubleshoot={() => setIsTroubleshootOpen(true)}
           onNewNote={handleNewNote}
           remoteTypingDevice={remoteTypingDevice}
+          sharedFiles={sharedFiles}
+          fileTransfers={fileTransfers}
+          onAttachFiles={handleAttachFiles}
+          onDownloadFile={handleDownloadFile}
+          onRemoveFile={handleRemoveFile}
+          onCancelTransfer={handleCancelTransfer}
         />
       ) : (
         /* Android App (Mobile Notepad / Legal Pad) */
@@ -1556,6 +1882,12 @@ export default function App() {
           onNewNote={handleNewNote}
           onOpenPermissions={() => setIsPermissionsOpen(true)}
           remoteTypingDevice={remoteTypingDevice}
+          sharedFiles={sharedFiles}
+          fileTransfers={fileTransfers}
+          onAttachFiles={handleAttachFiles}
+          onDownloadFile={handleDownloadFile}
+          onRemoveFile={handleRemoveFile}
+          onCancelTransfer={handleCancelTransfer}
         />
       )}
 
@@ -1615,19 +1947,29 @@ export default function App() {
         lanIp={remotePcTarget ? remotePcTarget.host : lanIp}
         lanPort={remotePcTarget ? remotePcTarget.port : lanPort}
         pin={pin}
+        sessionId={sessionId}
         e2eeKey={e2eeKey}
         e2eeEnabled={isE2eeActive}
-        onUpdateTarget={(newIp, newPort, newPin, newKey) => {
+        onUpdateTarget={(newIp, newPort, newPin, newKey, newRoom) => {
           suppressReconnectRef.current = false;
+          const cleanRoom = typeof newRoom === 'string' ? sanitizeRoomId(newRoom) : '';
           if (currentPlatform === 'windows' && isElectron && newIp !== lanIp && newIp !== '127.0.0.1') {
             const hasScheme = /^(https?|wss?):\/\//i.test(newIp);
-            handleJoinRemotePc(hasScheme ? newIp : `${newIp}:${newPort}`, newPin, newKey);
+            handleJoinRemotePc(
+              hasScheme ? newIp : `${newIp}:${newPort}`,
+              newPin,
+              newKey,
+              cleanRoom || undefined
+            );
             return;
           }
           setLanIp(newIp);
           safeStorageSet('clipsync_lan_ip', newIp);
           setLanPort(newPort);
           safeStorageSet('clipsync_lan_port', String(newPort));
+          const resolvedRoom = cleanRoom || 'DEFAULT';
+          setSessionId(resolvedRoom);
+          safeStorageSet('clipsync_room', resolvedRoom);
           if (newPin) {
             setPin(newPin);
             safeStorageSet('clipsync_pin', newPin);
@@ -1640,6 +1982,7 @@ export default function App() {
             setE2eeEnabled(enable);
             safeStorageSet('clipsync_e2ee_enabled', String(enable));
           }
+          setNeedsPairing(false);
           setWsRetryTrigger((prev) => prev + 1);
           showToast('Network settings updated', 'success');
         }}

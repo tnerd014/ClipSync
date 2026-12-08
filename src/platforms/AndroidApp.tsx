@@ -14,11 +14,13 @@ import {
   RotateCcw,
   ExternalLink,
   Lock,
-  HelpCircle
+  HelpCircle,
+  Paperclip
 } from 'lucide-react';
-import { NoteState, StickyColor, ClipItem, ConnectedDevice } from '../types';
+import { NoteState, StickyColor, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress } from '../types';
 import { triggerHaptic } from '../utils/device';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
+import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 
 interface AndroidAppProps {
   note: NoteState;
@@ -39,6 +41,12 @@ interface AndroidAppProps {
   onNewNote: () => void;
   onOpenPermissions?: () => void;
   remoteTypingDevice?: string | null;
+  sharedFiles?: SharedFileOffer[];
+  fileTransfers?: Record<string, FileTransferProgress>;
+  onAttachFiles?: (files: FileList | File[]) => void;
+  onDownloadFile?: (file: SharedFileOffer) => void;
+  onRemoveFile?: (fileId: string) => void;
+  onCancelTransfer?: (transferId: string) => void;
 }
 
 export const AndroidApp: React.FC<AndroidAppProps> = ({
@@ -57,8 +65,15 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
   onNewNote,
   onOpenPermissions,
   remoteTypingDevice,
+  sharedFiles = [],
+  fileTransfers = {},
+  onAttachFiles,
+  onDownloadFile,
+  onRemoveFile,
+  onCancelTransfer,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [copied, setCopied] = useState(false);
   const [showHistorySheet, setShowHistorySheet] = useState(false);
   const [isClearModalOpen, setIsClearModalOpen] = useState(false);
@@ -289,6 +304,30 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           </div>
         )}
 
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0 && onAttachFiles) {
+              onAttachFiles(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+
+        {/* Direct P2P File Attachment Strip */}
+        {onDownloadFile && onRemoveFile && onCancelTransfer && (
+          <FileAttachmentStrip
+            files={sharedFiles}
+            transfers={fileTransfers}
+            onDownload={onDownloadFile}
+            onRemove={onRemoveFile}
+            onCancelTransfer={onCancelTransfer}
+          />
+        )}
+
         {/* 3. SWIFTUI MINIMALIST BOTTOM TOOLBAR */}
         <footer className="relative z-20 flex items-center justify-around px-4 py-2 bg-[#fbf5cd] border-t border-[#e8dfb0]/80">
           <button
@@ -334,6 +373,23 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           >
             <ChevronRight className="w-5 h-5 stroke-[1.8]" />
           </button>
+
+          {onAttachFiles && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic();
+                fileInputRef.current?.click();
+              }}
+              title="Attach file (direct P2P)"
+              className="relative w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+            >
+              <Paperclip className="w-[17px] h-[17px] stroke-[1.8]" />
+              {sharedFiles.length > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-700" />
+              )}
+            </button>
+          )}
 
           <button
             onClick={handleCopy}

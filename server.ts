@@ -37,11 +37,23 @@ interface ClientMeta {
   isTyping?: boolean;
 }
 
+interface SharedFileMeta {
+  id: string;
+  name: string; // May be E2EE-encrypted string when E2EE is enabled
+  size: number;
+  mime: string;
+  senderDeviceId: string;
+  senderDeviceName: string;
+  createdAt: number;
+  encrypted: boolean;
+}
+
 interface SessionData {
   pin: string;
   hostDeviceId: string | null;
   note: NoteState & { isDefault?: boolean };
   history: ClipItem[];
+  files: SharedFileMeta[];
   deletedIds: Set<string>;
   deletedContents: Set<string>;
   lastClearedAt: number;
@@ -87,41 +99,102 @@ function isStrictLoopback(req: http.IncomingMessage): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
+const MAX_ROOM_PIN_ATTEMPTS = 12;
+const MAX_RATE_LIMIT_ENTRIES = 5000;
+
 function getRateLimitKey(req: http.IncomingMessage): string {
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
+    const parts = fwd
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    // Prefer the rightmost entry appended by the trusted reverse proxy (e.g. Cloud Run)
+    if (parts.length > 0) {
+      return parts[parts.length - 1];
+    }
   }
   return req.socket?.remoteAddress || 'unknown';
 }
 
-function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
-  const now = Date.now();
-  const entry = pinRateLimits.get(ip);
+function pruneRateLimitMap(now: number) {
+  if (pinRateLimits.size < MAX_RATE_LIMIT_ENTRIES) return;
+  for (const [k, v] of pinRateLimits.entries()) {
+    if (v.lockedUntil <= now && now - v.lastAttempt > RATE_LIMIT_WINDOW_MS) {
+      pinRateLimits.delete(k);
+    }
+  }
+  while (pinRateLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldest = pinRateLimits.keys().next().value;
+    if (!oldest) break;
+    pinRateLimits.delete(oldest);
+  }
+}
+
+function checkBucketLimit(bucketKey: string, now: number): { allowed: boolean; retryAfterSec: number } {
+  const entry = pinRateLimits.get(bucketKey);
   if (!entry) return { allowed: true, retryAfterSec: 0 };
   if (entry.lockedUntil > now) {
     return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
   }
   if (now - entry.lastAttempt > RATE_LIMIT_WINDOW_MS) {
-    pinRateLimits.delete(ip);
+    pinRateLimits.delete(bucketKey);
   }
   return { allowed: true, retryAfterSec: 0 };
 }
 
-function recordFailedPin(ip: string): { locked: boolean; remaining: number; retryAfterSec: number } {
-  const now = Date.now();
-  const prev = pinRateLimits.get(ip);
+function recordBucketFailure(
+  bucketKey: string,
+  maxAttempts: number,
+  now: number
+): { locked: boolean; remaining: number; retryAfterSec: number } {
+  pruneRateLimitMap(now);
+  const prev = pinRateLimits.get(bucketKey);
   const failedCount = prev && now - prev.lastAttempt <= RATE_LIMIT_WINDOW_MS ? prev.failedCount + 1 : 1;
-  if (failedCount >= MAX_PIN_ATTEMPTS) {
-    pinRateLimits.set(ip, { failedCount: 0, lockedUntil: now + PIN_LOCKOUT_MS, lastAttempt: now });
+  if (failedCount >= maxAttempts) {
+    pinRateLimits.set(bucketKey, { failedCount: 0, lockedUntil: now + PIN_LOCKOUT_MS, lastAttempt: now });
     return { locked: true, remaining: 0, retryAfterSec: Math.ceil(PIN_LOCKOUT_MS / 1000) };
   }
-  pinRateLimits.set(ip, { failedCount, lockedUntil: 0, lastAttempt: now });
-  return { locked: false, remaining: MAX_PIN_ATTEMPTS - failedCount, retryAfterSec: 0 };
+  pinRateLimits.set(bucketKey, { failedCount, lockedUntil: 0, lastAttempt: now });
+  return { locked: false, remaining: maxAttempts - failedCount, retryAfterSec: 0 };
 }
 
-function clearFailedPin(ip: string) {
-  pinRateLimits.delete(ip);
+function checkRateLimit(ip: string, sessionId?: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const ipCheck = checkBucketLimit(`ip:${ip}`, now);
+  if (!ipCheck.allowed) return ipCheck;
+  if (sessionId) {
+    const roomCheck = checkBucketLimit(`room:${normalizeSessionId(sessionId)}`, now);
+    if (!roomCheck.allowed) return roomCheck;
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordFailedPin(
+  ip: string,
+  sessionId?: string
+): { locked: boolean; remaining: number; retryAfterSec: number } {
+  const now = Date.now();
+  const ipFail = recordBucketFailure(`ip:${ip}`, MAX_PIN_ATTEMPTS, now);
+  if (sessionId) {
+    const roomFail = recordBucketFailure(
+      `room:${normalizeSessionId(sessionId)}`,
+      MAX_ROOM_PIN_ATTEMPTS,
+      now
+    );
+    if (roomFail.locked) return roomFail;
+    if (!ipFail.locked && roomFail.remaining < ipFail.remaining) {
+      return roomFail;
+    }
+  }
+  return ipFail;
+}
+
+function clearFailedPin(ip: string, sessionId?: string) {
+  pinRateLimits.delete(`ip:${ip}`);
+  if (sessionId) {
+    pinRateLimits.delete(`room:${normalizeSessionId(sessionId)}`);
+  }
 }
 
 function evictOldestIdleSession() {
@@ -160,6 +233,7 @@ function getOrCreateSession(sessionId: string): SessionData {
         isDefault: true,
       },
       history: [],
+      files: [],
       deletedIds: new Set(),
       deletedContents: new Set(),
       lastClearedAt: 0,
@@ -185,6 +259,31 @@ function broadcastToSession(sessionId: string, payload: any, senderWs?: WebSocke
   }
 }
 
+function sendToDeviceInSession(
+  sessionId: string,
+  targetDeviceId: string,
+  payload: any
+): boolean {
+  const normalized = normalizeSessionId(sessionId);
+  const json = JSON.stringify(payload);
+  let sent = false;
+  for (const [ws, meta] of clients.entries()) {
+    if (meta.sessionId === normalized && meta.deviceId === targetDeviceId && ws.readyState === WebSocket.OPEN) {
+      ws.send(json);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
+function pruneFilesForDevice(sessionId: string, deviceId: string): boolean {
+  const session = sessions.get(normalizeSessionId(sessionId));
+  if (!session || session.files.length === 0) return false;
+  const before = session.files.length;
+  session.files = session.files.filter((f) => f.senderDeviceId !== deviceId);
+  return session.files.length !== before;
+}
+
 function getSessionClients(sessionId: string) {
   const normalized = normalizeSessionId(sessionId);
   const result: Array<{ deviceId: string; deviceName: string; deviceType: string; isTyping?: boolean }> = [];
@@ -207,8 +306,17 @@ async function startServer() {
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Public health check (never exposes session PIN)
-  app.get('/api/health', (req, res) => {
+  // Public health check (never exposes session PIN; CORS enabled for Android/Electron Ping diagnostics)
+  app.options('/api/health', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.sendStatus(204);
+  });
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ status: 'ok', e2ee: true, timestamp: Date.now() });
   });
 
@@ -228,23 +336,23 @@ async function startServer() {
     rawSessionId: string
   ): { sessionId: string; session: SessionData } | null => {
     const ip = getRateLimitKey(req);
-    const limit = checkRateLimit(ip);
+    const sessionId = normalizeSessionId(rawSessionId);
+    const limit = checkRateLimit(ip, sessionId);
     if (!limit.allowed) {
       res.status(429).json({ error: `Too many PIN attempts. Retry in ${limit.retryAfterSec}s.` });
       return null;
     }
-    const sessionId = normalizeSessionId(rawSessionId);
     const session = sessionId === 'DEFAULT' ? getOrCreateSession('DEFAULT') : sessions.get(sessionId);
     const provided = String(req.headers['x-clipsync-pin'] || '');
     if (!session || !timingSafePinEqual(provided, session.pin)) {
-      const fail = recordFailedPin(ip);
+      const fail = recordFailedPin(ip, sessionId);
       const msg = fail.locked
         ? `Too many wrong PINs. Locked for ${fail.retryAfterSec}s.`
         : 'Invalid room or x-clipsync-pin header.';
       res.status(fail.locked ? 429 : 401).json({ error: msg });
       return null;
     }
-    clearFailedPin(ip);
+    clearFailedPin(ip, sessionId);
     session.lastActivity = Date.now();
     return { sessionId, session };
   };
@@ -371,7 +479,7 @@ async function startServer() {
           const isVerifiedHost = isLocalDesktopHost || isInitialHostClaim;
 
           if (!isVerifiedHost && session.pin) {
-            const limit = checkRateLimit(clientIp);
+            const limit = checkRateLimit(clientIp, currentSessionId);
             if (!limit.allowed) {
               ws.send(JSON.stringify({
                 type: 'auth:error',
@@ -386,7 +494,7 @@ async function startServer() {
 
             const providedPin = typeof msg.pin === 'string' ? msg.pin : '';
             if (!timingSafePinEqual(providedPin, session.pin)) {
-              const fail = recordFailedPin(clientIp);
+              const fail = recordFailedPin(clientIp, currentSessionId);
               ws.send(JSON.stringify({
                 type: 'auth:error',
                 sessionId: currentSessionId,
@@ -399,7 +507,7 @@ async function startServer() {
               }));
               return;
             }
-            clearFailedPin(clientIp);
+            clearFailedPin(clientIp, currentSessionId);
           }
 
           if (isVerifiedHost && !session.hostDeviceId) {
@@ -513,6 +621,7 @@ async function startServer() {
               pin: session.pin,
               note: session.note,
               history: session.history,
+              files: session.files,
               clients: getSessionClients(currentSessionId),
             })
           );
@@ -566,6 +675,13 @@ async function startServer() {
               } catch {}
               clients.delete(clientWs);
             }
+          }
+          if (pruneFilesForDevice(currentSessionId, targetId)) {
+            const session = getOrCreateSession(currentSessionId);
+            broadcastToSession(currentSessionId, {
+              type: 'file:sync',
+              files: session.files,
+            });
           }
           broadcastToSession(currentSessionId, {
             type: 'presence',
@@ -680,6 +796,77 @@ async function startServer() {
             },
             ws
           );
+        } else if (msg.type === 'file:offer') {
+          const session = getOrCreateSession(currentSessionId);
+          const rawFile = msg.file;
+          if (!rawFile || typeof rawFile.id !== 'string' || typeof rawFile.name !== 'string') return;
+          const cleanId = rawFile.id.trim().slice(0, 64);
+          const size = Number(rawFile.size);
+          if (!cleanId || !Number.isFinite(size) || size < 0 || size > 10 * 1024 * 1024 * 1024) return;
+          const offer: SharedFileMeta = {
+            id: cleanId,
+            name: rawFile.name.slice(0, 1024),
+            size: Math.floor(size),
+            mime: typeof rawFile.mime === 'string' ? rawFile.mime.slice(0, 128) : 'application/octet-stream',
+            senderDeviceId: senderMeta.deviceId,
+            senderDeviceName: senderMeta.deviceName || 'Device',
+            createdAt: Date.now(),
+            encrypted: Boolean(rawFile.encrypted),
+          };
+          session.files = [offer, ...session.files.filter((f) => f.id !== cleanId)].slice(0, 12);
+          broadcastToSession(currentSessionId, {
+            type: 'file:sync',
+            files: session.files,
+          });
+        } else if (msg.type === 'file:remove') {
+          const session = getOrCreateSession(currentSessionId);
+          const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
+          if (!fileId) return;
+          const before = session.files.length;
+          session.files = session.files.filter(
+            (f) => !(f.id === fileId && (f.senderDeviceId === senderMeta.deviceId || senderMeta.isHost))
+          );
+          if (session.files.length !== before) {
+            broadcastToSession(currentSessionId, {
+              type: 'file:sync',
+              files: session.files,
+            });
+          }
+        } else if (msg.type === 'file:request') {
+          const targetDeviceId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
+          const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim().slice(0, 64) : '';
+          const transferId = typeof msg.transferId === 'string' ? msg.transferId.trim().slice(0, 64) : '';
+          if (!targetDeviceId || !fileId || !transferId || targetDeviceId === senderMeta.deviceId) return;
+          const delivered = sendToDeviceInSession(currentSessionId, targetDeviceId, {
+            type: 'file:request',
+            fileId,
+            transferId,
+            fromDeviceId: senderMeta.deviceId,
+            fromDeviceName: senderMeta.deviceName || 'Device',
+          });
+          if (!delivered) {
+            ws.send(JSON.stringify({
+              type: 'rtc:signal',
+              transferId,
+              fromDeviceId: targetDeviceId,
+              signal: { kind: 'unavailable', reason: 'Sender is offline' },
+            }));
+          }
+        } else if (msg.type === 'rtc:signal') {
+          const targetDeviceId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
+          const transferId = typeof msg.transferId === 'string' ? msg.transferId.trim().slice(0, 64) : '';
+          const signal = msg.signal;
+          if (!targetDeviceId || !transferId || !signal || typeof signal !== 'object') return;
+          if (targetDeviceId === senderMeta.deviceId) return;
+          const allowedKinds = new Set(['offer', 'answer', 'ice', 'cancel', 'unavailable']);
+          if (typeof signal.kind !== 'string' || !allowedKinds.has(signal.kind)) return;
+          if (JSON.stringify(signal).length > 65536) return;
+          sendToDeviceInSession(currentSessionId, targetDeviceId, {
+            type: 'rtc:signal',
+            transferId,
+            fromDeviceId: senderMeta.deviceId,
+            signal,
+          });
         } else if (msg.type === 'typing') {
           if (!currentSessionId) return;
           const meta = clients.get(ws);
@@ -705,7 +892,19 @@ async function startServer() {
       if (meta) {
         const sid = meta.sessionId;
         const name = meta.deviceName;
+        const devId = meta.deviceId;
         clients.delete(ws);
+        // Only remove file offers if this device has no other active socket in the room
+        const stillOnline = getSessionClients(sid).some((c) => c.deviceId === devId);
+        if (!stillOnline && pruneFilesForDevice(sid, devId)) {
+          const session = sessions.get(normalizeSessionId(sid));
+          if (session) {
+            broadcastToSession(sid, {
+              type: 'file:sync',
+              files: session.files,
+            });
+          }
+        }
         broadcastToSession(sid, {
           type: 'presence',
           clients: getSessionClients(sid),

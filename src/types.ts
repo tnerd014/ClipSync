@@ -39,3 +39,28 @@ export interface ColorScheme {
   headerDark: string;
   accent: string;
 }
+
+export interface SharedFileOffer {
+  id: string;
+  name: string;
+  size: number;
+  mime: string;
+  senderDeviceId: string;
+  senderDeviceName: string;
+  createdAt: number;
+  encrypted: boolean;
+  isLocal?: boolean;
+}
+
+export interface FileTransferProgress {
+  transferId: string;
+  fileId: string;
+  direction: 'send' | 'receive';
+  status: 'connecting' | 'transferring' | 'done' | 'error' | 'canceled';
+  transferredBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBps: number;
+  error?: string;
+}
+

@@ -84,7 +84,7 @@
         </li>
       </ul>
 
-      <h2>2. Sync &amp; End-to-End Encryption</h2>
+      <h2>2. Sync, Peer-to-Peer Files &amp; End-to-End Encryption</h2>
       <p>
         When you choose to pair devices, notes and clip history are transmitted directly to the host
         or session you specify over encrypted connections (HTTPS / WSS). When End-to-End Encryption
@@ -92,6 +92,15 @@
         key shared only between your paired devices (via QR code URL fragment or manual entry). Any
         relay server forwards session data in memory only and does not receive your encryption key
         or persist your notes to a permanent database.
+      </p>
+      <p>
+        <strong>Optional Peer-to-Peer File Sharing:</strong> Files you attach stream directly
+        between your paired devices using WebRTC DataChannels (encrypted with DTLS plus optional
+        AES-256-GCM chunk and filename encryption). Zero file contents ever pass through or are
+        stored on NoteJotter servers — servers only exchange temporary connection setup messages
+        while both devices are open. On Android, files you choose to download are saved directly to
+        <code>Downloads/NoteJotter</code> without requesting broad storage permissions. Offered file
+        entries clear automatically when a device disconnects or switches rooms.
       </p>
 
       <h2>3. Device Permissions</h2>

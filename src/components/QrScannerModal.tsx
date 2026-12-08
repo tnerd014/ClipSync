@@ -20,16 +20,25 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const [manualInput, setManualInput] = useState('');
   const [scannedResult, setScannedResult] = useState<string | null>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const onScanSuccessRef = useRef(onScanSuccess);
+  const onCloseRef = useRef(onClose);
   const containerId = 'qr-camera-reader';
+
+  useEffect(() => {
+    onScanSuccessRef.current = onScanSuccess;
+    onCloseRef.current = onClose;
+  }, [onScanSuccess, onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
 
     let isMounted = true;
+    let handledScan = false;
     setScannerError(null);
     setScannedResult(null);
 
     const timer = setTimeout(async () => {
+      if (!isMounted) return;
       try {
         const scanner = new Html5Qrcode(containerId, {
           formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
@@ -45,16 +54,23 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
             aspectRatio: 1.0,
           },
           (decodedText) => {
-            if (!isMounted) return;
+            if (!isMounted || handledScan) return;
+            handledScan = true;
             triggerHaptic();
             setScannedResult(decodedText);
 
             scanner
               .stop()
-              .catch(console.error)
+              .catch(() => {})
               .finally(() => {
-                onScanSuccess(decodedText);
-                onClose();
+                try {
+                  scanner.clear();
+                } catch {}
+                if (scannerRef.current === scanner) {
+                  scannerRef.current = null;
+                }
+                onScanSuccessRef.current(decodedText);
+                onCloseRef.current();
               });
           },
           () => {}
@@ -68,14 +84,26 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
     return () => {
       isMounted = false;
       clearTimeout(timer);
-      if (scannerRef.current) {
-        if (scannerRef.current.isScanning) {
-          scannerRef.current.stop().catch(console.error);
+      const activeScanner = scannerRef.current;
+      scannerRef.current = null;
+      if (activeScanner) {
+        if (activeScanner.isScanning) {
+          activeScanner
+            .stop()
+            .catch(() => {})
+            .finally(() => {
+              try {
+                activeScanner.clear();
+              } catch {}
+            });
+        } else {
+          try {
+            activeScanner.clear();
+          } catch {}
         }
-        scannerRef.current = null;
       }
     };
-  }, [isOpen, onScanSuccess, onClose]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 

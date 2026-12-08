@@ -17,9 +17,12 @@ import {
   RotateCcw,
   Pin,
   LayoutTemplate,
+  Paperclip,
+  Upload,
 } from 'lucide-react';
-import { NoteState, ClipItem, ConnectedDevice } from '../types';
+import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress } from '../types';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
+import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 
 interface WindowsAppProps {
   note: NoteState;
@@ -44,6 +47,12 @@ interface WindowsAppProps {
   onNewNote: () => void;
   onOpenLanModal: () => void;
   onOpenTroubleshoot?: () => void;
+  sharedFiles?: SharedFileOffer[];
+  fileTransfers?: Record<string, FileTransferProgress>;
+  onAttachFiles?: (files: FileList | File[]) => void;
+  onDownloadFile?: (file: SharedFileOffer) => void;
+  onRemoveFile?: (fileId: string) => void;
+  onCancelTransfer?: (transferId: string) => void;
 }
 
 export const WindowsApp: React.FC<WindowsAppProps> = ({
@@ -61,6 +70,12 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   onClearHistory,
   onNewNote,
   onOpenLanModal,
+  sharedFiles = [],
+  fileTransfers = {},
+  onAttachFiles,
+  onDownloadFile,
+  onRemoveFile,
+  onCancelTransfer,
 }) => {
   const [copied, setCopied] = useState(false);
   const [pasted, setPasted] = useState(false);
@@ -70,6 +85,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   const [currentTime, setCurrentTime] = useState(new Date());
   const [isClearModalOpen, setIsClearModalOpen] = useState(false);
   const [isClearNoteModalOpen, setIsClearNoteModalOpen] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
 
   // Desktop Sticky Note Widget States (Always on Top & Mini Widget Mode)
   const initialWidget =
@@ -80,6 +96,8 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   const isElectron = typeof window !== 'undefined' && Boolean((window as any).electronAPI);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
 
   // Live clock for the "Today  12/4/2026 12:35 PM" header line
   useEffect(() => {
@@ -394,7 +412,67 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
       </header>
 
       {/* 2. CANARY YELLOW LINED LEGAL PAD BODY */}
-      <main className="relative flex-1 flex flex-col overflow-hidden bg-[#fbf5cd] text-neutral-900 shadow-inner">
+      <main
+        className="relative flex-1 flex flex-col overflow-hidden bg-[#fbf5cd] text-neutral-900 shadow-inner"
+        onDragEnter={(e) => {
+          if (!onAttachFiles) return;
+          if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDraggingFile(true);
+          }
+        }}
+        onDragOver={(e) => {
+          if (!onAttachFiles) return;
+          if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!onAttachFiles) return;
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) {
+            setIsDraggingFile(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (!onAttachFiles) return;
+          e.preventDefault();
+          dragDepthRef.current = 0;
+          setIsDraggingFile(false);
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            onAttachFiles(e.dataTransfer.files);
+          }
+        }}
+      >
+        {isDraggingFile && (
+          <div className="absolute inset-2 z-30 rounded-xl border-2 border-dashed border-[#6e3b26]/70 bg-[#fbf5cd]/92 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 pointer-events-none animate-in fade-in duration-100">
+            <div className="w-9 h-9 rounded-full bg-[#452315]/10 flex items-center justify-center text-[#452315]">
+              <Upload className="w-4 h-4 stroke-[2]" />
+            </div>
+            <p className="text-xs font-semibold text-[#2b170e] tracking-tight">
+              Drop file to stream peer-to-peer
+            </p>
+            <p className="text-[10px] text-[#6e3b26]/80">
+              Direct device-to-device · No server storage
+            </p>
+          </div>
+        )}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0 && onAttachFiles) {
+              onAttachFiles(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
         {!isWidgetMode && (
           <div className="flex items-center justify-between px-6 pt-2.5 pb-1 border-b border-[#e5dcab]/80 text-xs">
             <div className="flex items-center gap-2">
@@ -457,6 +535,17 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           </div>
         )}
 
+        {/* Direct P2P File Attachment Strip */}
+        {onDownloadFile && onRemoveFile && onCancelTransfer && (
+          <FileAttachmentStrip
+            files={sharedFiles}
+            transfers={fileTransfers}
+            onDownload={onDownloadFile}
+            onRemove={onRemoveFile}
+            onCancelTransfer={onCancelTransfer}
+          />
+        )}
+
         {/* 3. SWIFTUI MINIMALIST BOTTOM TOOLBAR */}
         <footer className="relative z-20 flex items-center justify-around px-3 py-1.5 bg-[#fbf5cd] border-t border-[#e8dfb0]/80">
           <button
@@ -504,6 +593,20 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           >
             {pasted ? <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[2.2]" /> : <Clipboard className="w-3.5 h-3.5 stroke-[1.8]" />}
           </button>
+
+          {onAttachFiles && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="Attach file (direct P2P)"
+              className="relative w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+            >
+              <Paperclip className="w-3.5 h-3.5 stroke-[1.8]" />
+              {sharedFiles.length > 0 && (
+                <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-700" />
+              )}
+            </button>
+          )}
 
           <button
             onClick={handleCopy}

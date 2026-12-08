@@ -42,11 +42,12 @@ export const PrivacyPolicyModal: React.FC<PrivacyPolicyModalProps> = ({
           </div>
 
           <div className="bg-white/[0.05] rounded-xl p-2 space-y-1">
-            <div className="text-[11px] font-semibold text-neutral-100">Encrypted Sync</div>
+            <div className="text-[11px] font-semibold text-neutral-100">Encrypted Sync &amp; P2P Files</div>
             <p className="text-[10px] text-neutral-300">
-              When paired, updates travel over encrypted connections (HTTPS/WSS). With AES-256-GCM
-              E2EE enabled, your key is shared only via QR fragment or manual entry and never sent
-              to servers.
+              When paired, notes travel over encrypted connections (HTTPS/WSS). Attached files
+              stream directly device-to-device (WebRTC) with zero server storage and save locally to
+              Downloads/NoteJotter on Android. With AES-256-GCM E2EE enabled, notes, filenames, and
+              file chunks are encrypted with your shared key, which is never sent to servers.
             </p>
           </div>
 

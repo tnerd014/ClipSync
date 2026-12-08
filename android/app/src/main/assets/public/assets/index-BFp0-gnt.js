@@ -11755,6 +11755,636 @@ function extractKeyFromCurrentWindow() {
 	if (typeof window === "undefined") return null;
 	return extractKeyFromUrl(window.location.href);
 }
+async function prepareBinaryAesKey(secret, saltBase64Url) {
+	const cleanSecret = (secret || "").trim();
+	if (!cleanSecret || !isWebCryptoAvailable()) return null;
+	const rawBytes = isRaw256BitKey(cleanSecret);
+	if (rawBytes) return {
+		key: await importRawAesKey(rawBytes),
+		mode: "raw"
+	};
+	let salt;
+	if (saltBase64Url) {
+		const decoded = base64UrlToBytes(saltBase64Url);
+		if (!decoded || decoded.length !== 16) return null;
+		salt = decoded;
+	} else {
+		const freshSalt = /* @__PURE__ */ new Uint8Array(16);
+		window.crypto.getRandomValues(freshSalt);
+		salt = freshSalt;
+	}
+	return {
+		key: await deriveKeyFromPassphrase(cleanSecret, salt),
+		mode: "pbkdf2",
+		salt: bytesToBase64Url(salt)
+	};
+}
+async function encryptBinaryChunk(plainBuffer, key) {
+	const iv = /* @__PURE__ */ new Uint8Array(12);
+	window.crypto.getRandomValues(iv);
+	const cipher = await window.crypto.subtle.encrypt({
+		name: "AES-GCM",
+		iv
+	}, key, plainBuffer);
+	const cipherBytes = new Uint8Array(cipher);
+	const out = new Uint8Array(12 + cipherBytes.length);
+	out.set(iv, 0);
+	out.set(cipherBytes, 12);
+	return out.buffer;
+}
+async function decryptBinaryChunk(packetBuffer, key) {
+	if (packetBuffer.byteLength <= 28) {
+		if (packetBuffer.byteLength < 28) return null;
+	}
+	try {
+		const bytes = new Uint8Array(packetBuffer);
+		const iv = bytes.subarray(0, 12);
+		const ct = bytes.subarray(12);
+		const plain = await window.crypto.subtle.decrypt({
+			name: "AES-GCM",
+			iv
+		}, key, ct);
+		return new Uint8Array(plain);
+	} catch {
+		return null;
+	}
+}
+// src/utils/p2pFiles.ts
+var CHUNK_SIZE = 65536;
+var MAX_BUFFERED_AMOUNT = 2097152;
+var LOW_BUFFERED_THRESHOLD = 524288;
+var HANDSHAKE_TIMEOUT_MS = 18e3;
+var DISK_STREAM_THRESHOLD = 157286400;
+var RTC_CONFIG = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
+function getAndroidFileBridge() {
+	if (typeof window === "undefined") return null;
+	const bridge = window.NoteJotterFiles;
+	if (bridge && typeof bridge.beginSave === "function" && typeof bridge.writeChunk === "function" && typeof bridge.finishSave === "function" && typeof bridge.abortSave === "function") return bridge;
+	return null;
+}
+function bytesToBase64(bytes) {
+	const SLICE = 32768;
+	let binary = "";
+	for (let i = 0; i < bytes.length; i += SLICE) {
+		const sub = bytes.subarray(i, Math.min(i + SLICE, bytes.length));
+		binary += String.fromCharCode.apply(null, Array.from(sub));
+	}
+	return btoa(binary);
+}
+function isWebRtcSupported() {
+	return typeof window !== "undefined" && typeof window.RTCPeerConnection !== "undefined";
+}
+function sanitizeFilename(raw) {
+	return String(raw || "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/[\\/]+/g, "_").replace(/\.\.+/g, ".").replace(/^\.+/, "").trim().slice(0, 140) || "shared-file.bin";
+}
+function formatFileSize(bytes) {
+	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1048576) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+	if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
+	return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+function formatSpeed(bps) {
+	if (!Number.isFinite(bps) || bps <= 0) return "";
+	return `${formatFileSize(bps)}/s`;
+}
+function generateTransferId() {
+	if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+		const bytes = /* @__PURE__ */ new Uint8Array(8);
+		window.crypto.getRandomValues(bytes);
+		return "tx-" + Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+	}
+	return `tx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+function triggerSafeBlobDownload(chunks, fileName) {
+	const blob = new Blob(chunks, { type: "application/octet-stream" });
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = sanitizeFilename(fileName);
+	a.rel = "noopener noreferrer";
+	a.style.display = "none";
+	document.body.appendChild(a);
+	a.click();
+	document.body.removeChild(a);
+	setTimeout(() => {
+		try {
+			URL.revokeObjectURL(url);
+		} catch {}
+	}, 6e4);
+}
+var P2pFileManager = class {
+	constructor(callbacks) {
+		this.localFiles = /* @__PURE__ */ new Map();
+		this.sessions = /* @__PURE__ */ new Map();
+		this.callbacks = callbacks;
+	}
+	updateCallbacks(callbacks) {
+		this.callbacks = callbacks;
+	}
+	registerLocalFile(fileId, file) {
+		this.localFiles.set(fileId, file);
+	}
+	unregisterLocalFile(fileId) {
+		this.localFiles.delete(fileId);
+		for (const [txId, sess] of this.sessions.entries()) if (sess.fileId === fileId && sess.direction === "send" && !sess.finished) this.cancelTransfer(txId);
+	}
+	getLocalFile(fileId) {
+		return this.localFiles.get(fileId);
+	}
+	hasLocalFile(fileId) {
+		return this.localFiles.has(fileId);
+	}
+	async requestDownload(fileId, fileName, fileSize, senderDeviceId) {
+		if (!isWebRtcSupported()) {
+			this.callbacks.onNotify?.("Peer-to-peer transfers are unsupported in this browser", "info");
+			return null;
+		}
+		const safeName = sanitizeFilename(fileName);
+		const transferId = generateTransferId();
+		const androidBridge = getAndroidFileBridge();
+		let androidSaveToken = void 0;
+		let writableStream = void 0;
+		if (androidBridge) try {
+			const token = androidBridge.beginSave(safeName);
+			if (token) androidSaveToken = token;
+		} catch {
+			androidSaveToken = void 0;
+		}
+		else if (fileSize >= DISK_STREAM_THRESHOLD && typeof window.showSaveFilePicker === "function") try {
+			writableStream = await (await window.showSaveFilePicker({ suggestedName: safeName })).createWritable();
+		} catch (err) {
+			if (err?.name === "AbortError") return null;
+			writableStream = void 0;
+		}
+		const pc = new RTCPeerConnection(RTC_CONFIG);
+		const session = {
+			transferId,
+			fileId,
+			peerDeviceId: senderDeviceId,
+			direction: "receive",
+			pc,
+			dc: null,
+			pendingIce: [],
+			remoteDescSet: false,
+			canceled: false,
+			finished: false,
+			timeoutId: null,
+			writableStream,
+			androidSaveToken
+		};
+		this.sessions.set(transferId, session);
+		const emit = (patch) => {
+			this.callbacks.onProgress({
+				transferId,
+				fileId,
+				direction: "receive",
+				status: "connecting",
+				transferredBytes: 0,
+				totalBytes: fileSize,
+				percent: 0,
+				speedBps: 0,
+				...patch
+			});
+		};
+		emit({ status: "connecting" });
+		session.timeoutId = setTimeout(() => {
+			if (!session.finished && !session.canceled && (!session.dc || session.dc.readyState !== "open")) this.failSession(session, "Direct P2P blocked by firewall — try same Wi-Fi");
+		}, HANDSHAKE_TIMEOUT_MS);
+		pc.onicecandidate = (e) => {
+			if (e.candidate && !session.canceled && !session.finished) this.callbacks.sendSignal(senderDeviceId, transferId, {
+				kind: "ice",
+				candidate: e.candidate.toJSON()
+			});
+		};
+		pc.onconnectionstatechange = () => {
+			if (session.canceled || session.finished) return;
+			if (pc.connectionState === "failed") this.failSession(session, "Direct P2P blocked by firewall — try same Wi-Fi");
+			else if (pc.connectionState === "disconnected") setTimeout(() => {
+				if (!session.canceled && !session.finished && pc.connectionState !== "connected") this.failSession(session, "Peer disconnected");
+			}, 4e3);
+		};
+		pc.ondatachannel = (event) => {
+			const dc = event.channel;
+			dc.binaryType = "arraybuffer";
+			session.dc = dc;
+			let expectedBytes = fileSize;
+			let receivedBytes = 0;
+			let isEncrypted = false;
+			let aesKey = null;
+			let startTime = Date.now();
+			let lastEmit = 0;
+			const memoryChunks = [];
+			let chain = Promise.resolve();
+			dc.onopen = () => {
+				if (session.timeoutId) {
+					clearTimeout(session.timeoutId);
+					session.timeoutId = null;
+				}
+				startTime = Date.now();
+				emit({ status: "transferring" });
+			};
+			dc.onmessage = (msgEvt) => {
+				if (session.canceled || session.finished) return;
+				const payload = msgEvt.data;
+				chain = chain.then(async () => {
+					if (session.canceled || session.finished) return;
+					if (typeof payload === "string") {
+						try {
+							const ctrl = JSON.parse(payload);
+							if (ctrl.kind === "meta") {
+								if (Number.isFinite(ctrl.totalBytes) && ctrl.totalBytes >= 0) expectedBytes = ctrl.totalBytes;
+								isEncrypted = Boolean(ctrl.encrypted);
+								if (isEncrypted) {
+									const { key } = this.callbacks.getE2eeSecret();
+									const prepared = await prepareBinaryAesKey(key, ctrl.salt);
+									if (!prepared) {
+										this.failSession(session, "Missing or wrong E2EE key");
+										return;
+									}
+									aesKey = prepared.key;
+								}
+								if (expectedBytes === 0) return;
+							} else if (ctrl.kind === "done") {
+								if (receivedBytes !== expectedBytes) {
+									this.failSession(session, "Incomplete transfer");
+									return;
+								}
+								session.finished = true;
+								let savedToAndroidDownloads = false;
+								if (session.androidSaveToken && androidBridge) {
+									const ok = androidBridge.finishSave(session.androidSaveToken);
+									session.androidSaveToken = void 0;
+									if (!ok) {
+										session.finished = false;
+										this.failSession(session, "Could not finish saving file on device");
+										return;
+									}
+									savedToAndroidDownloads = true;
+								} else if (session.writableStream) {
+									await session.writableStream.close();
+									session.writableStream = void 0;
+								} else {
+									triggerSafeBlobDownload(memoryChunks, safeName);
+									memoryChunks.length = 0;
+								}
+								const elapsedSec = Math.max((Date.now() - startTime) / 1e3, .05);
+								emit({
+									status: "done",
+									transferredBytes: expectedBytes,
+									totalBytes: expectedBytes,
+									percent: 100,
+									speedBps: Math.round(expectedBytes / elapsedSec)
+								});
+								this.callbacks.onNotify?.(savedToAndroidDownloads ? `Saved ${safeName} to Downloads/NoteJotter` : `Saved ${safeName}`, "success");
+								this.cleanupSession(transferId);
+							}
+						} catch {
+							this.failSession(session, "Invalid transfer header");
+						}
+						return;
+					}
+					let rawBuf;
+					if (payload instanceof ArrayBuffer) rawBuf = payload;
+					else if (payload instanceof Blob) rawBuf = await payload.arrayBuffer();
+					else return;
+					let plainBytes;
+					if (isEncrypted) {
+						if (!aesKey) {
+							this.failSession(session, "Missing E2EE key");
+							return;
+						}
+						const dec = await decryptBinaryChunk(rawBuf, aesKey);
+						if (!dec) {
+							this.failSession(session, "Decryption failed — check E2EE key");
+							return;
+						}
+						plainBytes = dec;
+					} else plainBytes = new Uint8Array(rawBuf);
+					receivedBytes += plainBytes.byteLength;
+					if (receivedBytes > expectedBytes + CHUNK_SIZE) {
+						this.failSession(session, "Unexpected file size mismatch");
+						return;
+					}
+					if (session.androidSaveToken && androidBridge) {
+						if (!androidBridge.writeChunk(session.androidSaveToken, bytesToBase64(plainBytes))) {
+							session.androidSaveToken = void 0;
+							this.failSession(session, "Could not write file to device storage");
+							return;
+						}
+					} else if (session.writableStream) await session.writableStream.write(plainBytes);
+					else memoryChunks.push(plainBytes);
+					const now = Date.now();
+					if (now - lastEmit >= 100 || receivedBytes >= expectedBytes) {
+						lastEmit = now;
+						const elapsedSec = Math.max((now - startTime) / 1e3, .05);
+						const percent = expectedBytes > 0 ? Math.min(99, Math.round(receivedBytes / expectedBytes * 100)) : 100;
+						emit({
+							status: "transferring",
+							transferredBytes: receivedBytes,
+							totalBytes: expectedBytes,
+							percent,
+							speedBps: Math.round(receivedBytes / elapsedSec)
+						});
+					}
+				});
+			};
+			dc.onerror = () => {
+				if (!session.canceled && !session.finished) this.failSession(session, "Data channel error");
+			};
+		};
+		this.callbacks.sendRequest(senderDeviceId, fileId, transferId);
+		return transferId;
+	}
+	async handleIncomingRequest(fileId, transferId, requesterDeviceId) {
+		const file = this.localFiles.get(fileId);
+		if (!file) {
+			this.callbacks.sendSignal(requesterDeviceId, transferId, {
+				kind: "unavailable",
+				reason: "File is no longer available on sender"
+			});
+			return;
+		}
+		if (!isWebRtcSupported()) {
+			this.callbacks.sendSignal(requesterDeviceId, transferId, {
+				kind: "unavailable",
+				reason: "Sender browser does not support WebRTC"
+			});
+			return;
+		}
+		const pc = new RTCPeerConnection(RTC_CONFIG);
+		const dc = pc.createDataChannel("notejotter-file", { ordered: true });
+		dc.binaryType = "arraybuffer";
+		dc.bufferedAmountLowThreshold = LOW_BUFFERED_THRESHOLD;
+		const session = {
+			transferId,
+			fileId,
+			peerDeviceId: requesterDeviceId,
+			direction: "send",
+			pc,
+			dc,
+			pendingIce: [],
+			remoteDescSet: false,
+			canceled: false,
+			finished: false,
+			timeoutId: null
+		};
+		this.sessions.set(transferId, session);
+		const emit = (patch) => {
+			this.callbacks.onProgress({
+				transferId,
+				fileId,
+				direction: "send",
+				status: "connecting",
+				transferredBytes: 0,
+				totalBytes: file.size,
+				percent: 0,
+				speedBps: 0,
+				...patch
+			});
+		};
+		emit({ status: "connecting" });
+		session.timeoutId = setTimeout(() => {
+			if (!session.finished && !session.canceled && dc.readyState !== "open") this.failSession(session, "Could not connect directly to peer");
+		}, HANDSHAKE_TIMEOUT_MS);
+		pc.onicecandidate = (e) => {
+			if (e.candidate && !session.canceled && !session.finished) this.callbacks.sendSignal(requesterDeviceId, transferId, {
+				kind: "ice",
+				candidate: e.candidate.toJSON()
+			});
+		};
+		pc.onconnectionstatechange = () => {
+			if (session.canceled || session.finished) return;
+			if (pc.connectionState === "failed") this.failSession(session, "Direct P2P connection failed");
+		};
+		dc.onopen = async () => {
+			if (session.timeoutId) {
+				clearTimeout(session.timeoutId);
+				session.timeoutId = null;
+			}
+			try {
+				const { enabled, key } = this.callbacks.getE2eeSecret();
+				let aesKey = null;
+				let salt;
+				let encrypted = false;
+				if (enabled && key.trim() && isWebCryptoAvailable()) {
+					const prepared = await prepareBinaryAesKey(key);
+					if (prepared) {
+						aesKey = prepared.key;
+						salt = prepared.salt;
+						encrypted = true;
+					}
+				}
+				dc.send(JSON.stringify({
+					kind: "meta",
+					totalBytes: file.size,
+					encrypted,
+					salt
+				}));
+				const startTime = Date.now();
+				let lastEmit = 0;
+				let offset = 0;
+				while (offset < file.size) {
+					if (session.canceled || dc.readyState !== "open") return;
+					if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) await new Promise((resolve) => {
+						const onLow = () => {
+							dc.removeEventListener("bufferedamountlow", onLow);
+							dc.removeEventListener("close", onClose);
+							resolve();
+						};
+						const onClose = () => {
+							dc.removeEventListener("bufferedamountlow", onLow);
+							dc.removeEventListener("close", onClose);
+							resolve();
+						};
+						dc.addEventListener("bufferedamountlow", onLow);
+						dc.addEventListener("close", onClose);
+					});
+					if (session.canceled || dc.readyState !== "open") return;
+					const plainBuf = await file.slice(offset, Math.min(offset + CHUNK_SIZE, file.size)).arrayBuffer();
+					const wireBuf = aesKey ? await encryptBinaryChunk(plainBuf, aesKey) : plainBuf;
+					if (session.canceled || dc.readyState !== "open") return;
+					dc.send(wireBuf);
+					offset += plainBuf.byteLength;
+					const now = Date.now();
+					if (now - lastEmit >= 100 || offset >= file.size) {
+						lastEmit = now;
+						const elapsedSec = Math.max((now - startTime) / 1e3, .05);
+						emit({
+							status: "transferring",
+							transferredBytes: offset,
+							totalBytes: file.size,
+							percent: file.size > 0 ? Math.min(99, Math.round(offset / file.size * 100)) : 100,
+							speedBps: Math.round(offset / elapsedSec)
+						});
+					}
+				}
+				if (dc.bufferedAmount > LOW_BUFFERED_THRESHOLD && dc.readyState === "open") await new Promise((resolve) => {
+					const onLow = () => {
+						dc.removeEventListener("bufferedamountlow", onLow);
+						resolve();
+					};
+					dc.addEventListener("bufferedamountlow", onLow);
+					setTimeout(resolve, 2500);
+				});
+				if (session.canceled || dc.readyState !== "open") return;
+				dc.send(JSON.stringify({ kind: "done" }));
+				session.finished = true;
+				const elapsedSec = Math.max((Date.now() - startTime) / 1e3, .05);
+				emit({
+					status: "done",
+					transferredBytes: file.size,
+					totalBytes: file.size,
+					percent: 100,
+					speedBps: Math.round(file.size / elapsedSec)
+				});
+				setTimeout(() => this.cleanupSession(transferId), 1500);
+			} catch {
+				if (!session.canceled && !session.finished) this.failSession(session, "Failed reading file");
+			}
+		};
+		try {
+			const offer = await pc.createOffer();
+			await pc.setLocalDescription(offer);
+			this.callbacks.sendSignal(requesterDeviceId, transferId, {
+				kind: "offer",
+				sdp: offer
+			});
+		} catch {
+			this.failSession(session, "Could not start P2P offer");
+		}
+	}
+	async handleIncomingSignal(transferId, fromDeviceId, signal) {
+		const session = this.sessions.get(transferId);
+		if (!session || session.peerDeviceId !== fromDeviceId) return;
+		if (signal.kind === "cancel") {
+			session.canceled = true;
+			this.callbacks.onProgress({
+				transferId,
+				fileId: session.fileId,
+				direction: session.direction,
+				status: "canceled",
+				transferredBytes: 0,
+				totalBytes: 0,
+				percent: 0,
+				speedBps: 0
+			});
+			this.cleanupSession(transferId);
+			return;
+		}
+		if (signal.kind === "unavailable") {
+			this.failSession(session, signal.reason || "File unavailable on sender");
+			return;
+		}
+		try {
+			if (signal.kind === "offer" && session.direction === "receive") {
+				await session.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+				session.remoteDescSet = true;
+				await this.flushPendingIce(session);
+				const answer = await session.pc.createAnswer();
+				await session.pc.setLocalDescription(answer);
+				this.callbacks.sendSignal(fromDeviceId, transferId, {
+					kind: "answer",
+					sdp: answer
+				});
+			} else if (signal.kind === "answer" && session.direction === "send") {
+				await session.pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+				session.remoteDescSet = true;
+				await this.flushPendingIce(session);
+			} else if (signal.kind === "ice") {
+				if (session.remoteDescSet) await session.pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+				else session.pendingIce.push(signal.candidate);
+			}
+		} catch {
+			if (!session.canceled && !session.finished) this.failSession(session, "WebRTC signaling failed");
+		}
+	}
+	async flushPendingIce(session) {
+		while (session.pendingIce.length > 0) {
+			const candidate = session.pendingIce.shift();
+			if (!candidate) continue;
+			try {
+				await session.pc.addIceCandidate(new RTCIceCandidate(candidate));
+			} catch {}
+		}
+	}
+	cancelTransfer(transferId) {
+		const session = this.sessions.get(transferId);
+		if (!session) return;
+		session.canceled = true;
+		try {
+			this.callbacks.sendSignal(session.peerDeviceId, transferId, { kind: "cancel" });
+		} catch {}
+		this.callbacks.onProgress({
+			transferId,
+			fileId: session.fileId,
+			direction: session.direction,
+			status: "canceled",
+			transferredBytes: 0,
+			totalBytes: 0,
+			percent: 0,
+			speedBps: 0
+		});
+		this.cleanupSession(transferId);
+	}
+	failSession(session, reason) {
+		if (session.finished || session.canceled) return;
+		session.finished = true;
+		this.callbacks.onProgress({
+			transferId: session.transferId,
+			fileId: session.fileId,
+			direction: session.direction,
+			status: "error",
+			transferredBytes: 0,
+			totalBytes: 0,
+			percent: 0,
+			speedBps: 0,
+			error: reason
+		});
+		this.cleanupSession(session.transferId);
+	}
+	cleanupSession(transferId) {
+		const session = this.sessions.get(transferId);
+		if (!session) return;
+		this.sessions.delete(transferId);
+		if (session.timeoutId) {
+			clearTimeout(session.timeoutId);
+			session.timeoutId = null;
+		}
+		if (session.androidSaveToken) {
+			const bridge = getAndroidFileBridge();
+			try {
+				bridge?.abortSave(session.androidSaveToken);
+			} catch {}
+			session.androidSaveToken = void 0;
+		}
+		if (session.writableStream) {
+			try {
+				session.writableStream.abort();
+			} catch {}
+			session.writableStream = void 0;
+		}
+		if (session.dc) try {
+			session.dc.onopen = null;
+			session.dc.onmessage = null;
+			session.dc.onerror = null;
+			session.dc.close();
+		} catch {}
+		try {
+			session.pc.onicecandidate = null;
+			session.pc.onconnectionstatechange = null;
+			session.pc.ondatachannel = null;
+			session.pc.close();
+		} catch {}
+	}
+	destroyAllTransfers() {
+		for (const txId of Array.from(this.sessions.keys())) this.cleanupSession(txId);
+	}
+	clearAll() {
+		this.destroyAllTransfers();
+		this.localFiles.clear();
+	}
+};
 // node_modules/lucide-react/dist/esm/shared/src/utils.js
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -11997,6 +12627,26 @@ var Copy = createLucideIcon("copy", [["rect", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Download = createLucideIcon("download", [
+	["path", {
+		d: "M12 15V3",
+		key: "m9g1x1"
+	}],
+	["path", {
+		d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+		key: "ih7n3h"
+	}],
+	["path", {
+		d: "m7 10 5 5 5-5",
+		key: "brsn70"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var ExternalLink = createLucideIcon("external-link", [
 	["path", {
 		d: "M15 3h6v6",
@@ -12056,6 +12706,152 @@ var Eye = createLucideIcon("eye", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var FileArchive = createLucideIcon("file-archive", [
+	["path", {
+		d: "M10 12v-1",
+		key: "v7bkov"
+	}],
+	["path", {
+		d: "M10 18v-2",
+		key: "1cjy8d"
+	}],
+	["path", {
+		d: "M10 7V6",
+		key: "dljcrl"
+	}],
+	["path", {
+		d: "M14 2v4a2 2 0 0 0 2 2h4",
+		key: "tnqrlb"
+	}],
+	["path", {
+		d: "M15.5 22H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v16a2 2 0 0 0 .274 1.01",
+		key: "gkbcor"
+	}],
+	["circle", {
+		cx: "10",
+		cy: "20",
+		r: "2",
+		key: "1xzdoj"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var FileText = createLucideIcon("file-text", [
+	["path", {
+		d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
+		key: "1rqfz7"
+	}],
+	["path", {
+		d: "M14 2v4a2 2 0 0 0 2 2h4",
+		key: "tnqrlb"
+	}],
+	["path", {
+		d: "M10 9H8",
+		key: "b1mrlr"
+	}],
+	["path", {
+		d: "M16 13H8",
+		key: "t4e002"
+	}],
+	["path", {
+		d: "M16 17H8",
+		key: "z1uh3a"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Film = createLucideIcon("film", [
+	["rect", {
+		width: "18",
+		height: "18",
+		x: "3",
+		y: "3",
+		rx: "2",
+		key: "afitv7"
+	}],
+	["path", {
+		d: "M7 3v18",
+		key: "bbkbws"
+	}],
+	["path", {
+		d: "M3 7.5h4",
+		key: "zfgn84"
+	}],
+	["path", {
+		d: "M3 12h18",
+		key: "1i2n21"
+	}],
+	["path", {
+		d: "M3 16.5h4",
+		key: "1230mu"
+	}],
+	["path", {
+		d: "M17 3v18",
+		key: "in4fa5"
+	}],
+	["path", {
+		d: "M17 7.5h4",
+		key: "myr1c1"
+	}],
+	["path", {
+		d: "M17 16.5h4",
+		key: "go4c1d"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var File$1 = createLucideIcon("file", [["path", {
+	d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
+	key: "1rqfz7"
+}], ["path", {
+	d: "M14 2v4a2 2 0 0 0 2 2h4",
+	key: "tnqrlb"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Image$1 = createLucideIcon("image", [
+	["rect", {
+		width: "18",
+		height: "18",
+		x: "3",
+		y: "3",
+		rx: "2",
+		ry: "2",
+		key: "1m3agn"
+	}],
+	["circle", {
+		cx: "9",
+		cy: "9",
+		r: "2",
+		key: "af1f0g"
+	}],
+	["path", {
+		d: "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21",
+		key: "1xmnt7"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var LayoutTemplate = createLucideIcon("layout-template", [
 	["rect", {
 		width: "18",
@@ -12105,6 +12901,16 @@ var Link2 = createLucideIcon("link-2", [
 		key: "1jonct"
 	}]
 ]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var LoaderCircle = createLucideIcon("loader-circle", [["path", {
+	d: "M21 12a9 9 0 1 1-6.219-8.56",
+	key: "13zald"
+}]]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -12198,6 +13004,40 @@ var Monitor = createLucideIcon("monitor", [
 		key: "vw1qmm"
 	}]
 ]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Music = createLucideIcon("music", [
+	["path", {
+		d: "M9 18V5l12-2v13",
+		key: "1jmyc2"
+	}],
+	["circle", {
+		cx: "6",
+		cy: "18",
+		r: "3",
+		key: "fqmcym"
+	}],
+	["circle", {
+		cx: "18",
+		cy: "16",
+		r: "3",
+		key: "1hluhg"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Paperclip = createLucideIcon("paperclip", [["path", {
+	d: "m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551",
+	key: "1miecu"
+}]]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -12464,6 +13304,26 @@ var TriangleAlert = createLucideIcon("triangle-alert", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Upload = createLucideIcon("upload", [
+	["path", {
+		d: "M12 3v12",
+		key: "1x0j5s"
+	}],
+	["path", {
+		d: "m17 8-5-5-5 5",
+		key: "7q97r8"
+	}],
+	["path", {
+		d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
+		key: "ih7n3h"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var UserMinus = createLucideIcon("user-minus", [
 	["path", {
 		d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2",
@@ -12618,9 +13478,119 @@ var ClearHistoryModal = ({ isOpen, onClose, onConfirm, itemCount }) => {
 		})
 	});
 };
+// src/components/FileAttachmentStrip.tsx
+function getFileIcon(mime, name) {
+	const lowerMime = (mime || "").toLowerCase();
+	const lowerName = (name || "").toLowerCase();
+	if (lowerMime.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp|heic|svg)$/.test(lowerName)) return Image$1;
+	if (lowerMime.startsWith("video/") || /\.(mp4|mov|mkv|webm|avi)$/.test(lowerName)) return Film;
+	if (lowerMime.startsWith("audio/") || /\.(mp3|wav|m4a|ogg|flac)$/.test(lowerName)) return Music;
+	if (lowerMime.includes("zip") || lowerMime.includes("compressed") || lowerMime.includes("tar") || /\.(zip|rar|7z|tar|gz)$/.test(lowerName)) return FileArchive;
+	if (lowerMime.startsWith("text/") || lowerMime.includes("pdf") || lowerMime.includes("document") || /\.(pdf|txt|md|docx?|xlsx?|csv|json|pptx?)$/.test(lowerName)) return FileText;
+	return File$1;
+}
+var FileAttachmentStrip = ({ files, transfers, onDownload, onRemove, onCancelTransfer }) => {
+	if (!files || files.length === 0) return null;
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: "max-h-32 overflow-y-auto px-3.5 py-1.5 bg-[#f5ecc0]/90 border-t border-[#e2d69b]/80 space-y-1 z-10 select-none",
+		"aria-label": "Attached files",
+		children: files.map((file) => {
+			const safeName = sanitizeFilename(file.name);
+			const Icon = getFileIcon(file.mime, safeName);
+			const tx = transfers[file.id];
+			const isActive = tx && (tx.status === "connecting" || tx.status === "transferring");
+			const isDone = tx?.status === "done";
+			const isError = tx?.status === "error";
+			const speedLabel = tx?.speedBps ? formatSpeed(tx.speedBps) : "";
+			return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "rounded-lg bg-[#fbf5cd]/90 border border-[#e2d69b] px-2.5 py-1.5 shadow-[0_1px_0_rgba(69,35,21,0.04)]",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-2 min-w-0",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "w-6 h-6 rounded-md bg-[#452315]/[0.08] flex items-center justify-center shrink-0 text-[#6e3b26]",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "w-3.5 h-3.5 stroke-[1.8]" })
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex-1 min-w-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-1 min-w-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "text-[11px] font-medium text-[#2b170e] truncate leading-tight",
+										title: safeName,
+										children: safeName
+									}), file.encrypted && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Lock, {
+										className: "w-2.5 h-2.5 text-emerald-700 shrink-0 stroke-[2.2]",
+										"aria-label": "End-to-end encrypted"
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-1.5 text-[10px] text-[#6e3b26]/80 leading-tight truncate",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "font-mono tabular-nums",
+											children: formatFileSize(file.size)
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											"aria-hidden": "true",
+											children: "·"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "truncate",
+											children: isActive ? tx.status === "connecting" ? "Connecting directly..." : `${tx.direction === "send" ? "Sending" : "Receiving"} ${tx.percent}%${speedLabel ? ` · ${speedLabel}` : ""}` : file.isLocal ? "Sharing" : file.senderDeviceName || "Paired device"
+										})
+									]
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "flex items-center gap-1 shrink-0",
+								children: isActive && tx ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+									type: "button",
+									onClick: () => onCancelTransfer(tx.transferId),
+									title: "Cancel transfer",
+									className: "inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/[0.07] hover:bg-black/[0.13] active:scale-95 text-[10px] font-medium text-[#452315] transition-all cursor-pointer",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LoaderCircle, { className: "w-2.5 h-2.5 animate-spin text-emerald-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Cancel" })]
+								}) : file.isLocal ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [isDone && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-800 px-1.5 py-0.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3 h-3 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sent" })]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => onRemove(file.id),
+									title: "Stop sharing file",
+									"aria-label": `Remove ${safeName}`,
+									className: "w-6 h-6 flex items-center justify-center rounded-md text-[#6e3b26]/75 hover:text-[#991b1b] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "w-3.5 h-3.5 stroke-[2]" })
+								})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => onDownload(file),
+									title: isError ? "Retry download" : isDone ? "Download again" : "Download directly",
+									className: `inline-flex items-center gap-1 px-2 py-1 rounded-md active:scale-95 text-[10px] font-medium transition-all cursor-pointer ${isDone ? "bg-emerald-800/12 hover:bg-emerald-800/20 text-emerald-900" : isError ? "bg-[#991b1b]/15 hover:bg-[#991b1b]/25 text-[#7f1d1d]" : "bg-[#452315] hover:bg-[#5c301e] text-[#faf3e0]"}`,
+									children: isDone ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-2.5 h-2.5 stroke-[2.4]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Saved" })] }) : isError ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RotateCcw, { className: "w-2.5 h-2.5 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Retry" })] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "w-2.5 h-2.5 stroke-[2.2]" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Download" })] })
+								})
+							})
+						]
+					}),
+					isActive && tx && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "mt-1.5 h-1 w-full bg-black/10 rounded-full overflow-hidden",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: `h-full bg-emerald-700 rounded-full transition-all duration-150 ${tx.status === "connecting" ? "w-1/4 animate-pulse" : ""}`,
+							style: tx.status === "transferring" ? { width: `${Math.max(2, Math.min(100, tx.percent))}%` } : void 0
+						})
+					}),
+					isError && tx?.error && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "mt-0.5 text-[10px] text-[#991b1b] truncate leading-tight",
+						title: tx.error,
+						children: tx.error
+					})
+				]
+			}, file.id);
+		})
+	});
+};
 // src/platforms/AndroidApp.tsx
-var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onOpenScanner, onOpenPinModal, onOpenTroubleshoot, onNewNote, onOpenPermissions, remoteTypingDevice }) => {
+var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onOpenScanner, onOpenPinModal, onOpenTroubleshoot, onNewNote, onOpenPermissions, remoteTypingDevice, sharedFiles = [], fileTransfers = {}, onAttachFiles, onDownloadFile, onRemoveFile, onCancelTransfer }) => {
 	const textareaRef = (0, import_react.useRef)(null);
+	const fileInputRef = (0, import_react.useRef)(null);
 	const [copied, setCopied] = (0, import_react.useState)(false);
 	const [showHistorySheet, setShowHistorySheet] = (0, import_react.useState)(false);
 	const [isClearModalOpen, setIsClearModalOpen] = (0, import_react.useState)(false);
@@ -12807,6 +13777,23 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 							})]
 						}, i))
 					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+						ref: fileInputRef,
+						type: "file",
+						multiple: true,
+						className: "hidden",
+						onChange: (e) => {
+							if (e.target.files && e.target.files.length > 0 && onAttachFiles) onAttachFiles(e.target.files);
+							e.target.value = "";
+						}
+					}),
+					onDownloadFile && onRemoveFile && onCancelTransfer && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileAttachmentStrip, {
+						files: sharedFiles,
+						transfers: fileTransfers,
+						onDownload: onDownloadFile,
+						onRemove: onRemoveFile,
+						onCancelTransfer
+					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("footer", {
 						className: "relative z-20 flex items-center justify-around px-4 py-2 bg-[#fbf5cd] border-t border-[#e8dfb0]/80",
 						children: [
@@ -12842,6 +13829,16 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 								title: "Next Note",
 								className: "w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer",
 								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronRight, { className: "w-5 h-5 stroke-[1.8]" })
+							}),
+							onAttachFiles && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => {
+									triggerHaptic();
+									fileInputRef.current?.click();
+								},
+								title: "Attach file (direct P2P)",
+								className: "relative w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Paperclip, { className: "w-[17px] h-[17px] stroke-[1.8]" }), sharedFiles.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-700" })]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								onClick: handleCopy,
@@ -12979,7 +13976,7 @@ var AndroidApp = ({ note, connectedDevices, history, pin, onTextChange, onSaveTo
 	});
 };
 // src/platforms/WindowsApp.tsx
-var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remoteTypingDevice, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onNewNote, onOpenLanModal }) => {
+var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remoteTypingDevice, onTextChange, onSaveToHistory, onRestoreClip, onDeleteClip, onClearHistory, onNewNote, onOpenLanModal, sharedFiles = [], fileTransfers = {}, onAttachFiles, onDownloadFile, onRemoveFile, onCancelTransfer }) => {
 	const [copied, setCopied] = (0, import_react.useState)(false);
 	const [pasted, setPasted] = (0, import_react.useState)(false);
 	const [isHistoryOpen, setIsHistoryOpen] = (0, import_react.useState)(false);
@@ -12988,11 +13985,14 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 	const [currentTime, setCurrentTime] = (0, import_react.useState)(/* @__PURE__ */ new Date());
 	const [isClearModalOpen, setIsClearModalOpen] = (0, import_react.useState)(false);
 	const [isClearNoteModalOpen, setIsClearNoteModalOpen] = (0, import_react.useState)(false);
+	const [isDraggingFile, setIsDraggingFile] = (0, import_react.useState)(false);
 	const initialWidget = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("widget") === "1";
 	const [isPinned, setIsPinned] = (0, import_react.useState)(initialWidget);
 	const [isWidgetMode, setIsWidgetMode] = (0, import_react.useState)(initialWidget);
 	const isElectron = typeof window !== "undefined" && Boolean(window.electronAPI);
 	const textareaRef = (0, import_react.useRef)(null);
+	const fileInputRef = (0, import_react.useRef)(null);
+	const dragDepthRef = (0, import_react.useRef)(0);
 	(0, import_react.useEffect)(() => {
 		const timer = setInterval(() => setCurrentTime(/* @__PURE__ */ new Date()), 3e4);
 		return () => clearInterval(timer);
@@ -13216,7 +14216,62 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
 				className: "relative flex-1 flex flex-col overflow-hidden bg-[#fbf5cd] text-neutral-900 shadow-inner",
+				onDragEnter: (e) => {
+					if (!onAttachFiles) return;
+					if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+						e.preventDefault();
+						dragDepthRef.current += 1;
+						setIsDraggingFile(true);
+					}
+				},
+				onDragOver: (e) => {
+					if (!onAttachFiles) return;
+					if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+						e.preventDefault();
+						e.dataTransfer.dropEffect = "copy";
+					}
+				},
+				onDragLeave: (e) => {
+					if (!onAttachFiles) return;
+					e.preventDefault();
+					dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+					if (dragDepthRef.current === 0) setIsDraggingFile(false);
+				},
+				onDrop: (e) => {
+					if (!onAttachFiles) return;
+					e.preventDefault();
+					dragDepthRef.current = 0;
+					setIsDraggingFile(false);
+					if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) onAttachFiles(e.dataTransfer.files);
+				},
 				children: [
+					isDraggingFile && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "absolute inset-2 z-30 rounded-xl border-2 border-dashed border-[#6e3b26]/70 bg-[#fbf5cd]/92 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 pointer-events-none animate-in fade-in duration-100",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "w-9 h-9 rounded-full bg-[#452315]/10 flex items-center justify-center text-[#452315]",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Upload, { className: "w-4 h-4 stroke-[2]" })
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-xs font-semibold text-[#2b170e] tracking-tight",
+								children: "Drop file to stream peer-to-peer"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "text-[10px] text-[#6e3b26]/80",
+								children: "Direct device-to-device · No server storage"
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+						ref: fileInputRef,
+						type: "file",
+						multiple: true,
+						className: "hidden",
+						onChange: (e) => {
+							if (e.target.files && e.target.files.length > 0 && onAttachFiles) onAttachFiles(e.target.files);
+							e.target.value = "";
+						}
+					}),
 					!isWidgetMode && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 						className: "flex items-center justify-between px-6 pt-2.5 pb-1 border-b border-[#e5dcab]/80 text-xs",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -13265,6 +14320,13 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 							})]
 						}, i))
 					}),
+					onDownloadFile && onRemoveFile && onCancelTransfer && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileAttachmentStrip, {
+						files: sharedFiles,
+						transfers: fileTransfers,
+						onDownload: onDownloadFile,
+						onRemove: onRemoveFile,
+						onCancelTransfer
+					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("footer", {
 						className: "relative z-20 flex items-center justify-around px-3 py-1.5 bg-[#fbf5cd] border-t border-[#e8dfb0]/80",
 						children: [
@@ -13300,6 +14362,13 @@ var WindowsApp = ({ note, history, connectedDevices, pin, lanIp, lanPort, remote
 								title: "Paste",
 								className: "w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer",
 								children: pasted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "w-3.5 h-3.5 text-emerald-700 stroke-[2.2]" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Clipboard, { className: "w-3.5 h-3.5 stroke-[1.8]" })
+							}),
+							onAttachFiles && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: () => fileInputRef.current?.click(),
+								title: "Attach file (direct P2P)",
+								className: "relative w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Paperclip, { className: "w-3.5 h-3.5 stroke-[1.8]" }), sharedFiles.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-emerald-700" })]
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								onClick: handleCopy,
@@ -44918,13 +45987,21 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 	const [manualInput, setManualInput] = (0, import_react.useState)("");
 	const [scannedResult, setScannedResult] = (0, import_react.useState)(null);
 	const scannerRef = (0, import_react.useRef)(null);
+	const onScanSuccessRef = (0, import_react.useRef)(onScanSuccess);
+	const onCloseRef = (0, import_react.useRef)(onClose);
 	const containerId = "qr-camera-reader";
+	(0, import_react.useEffect)(() => {
+		onScanSuccessRef.current = onScanSuccess;
+		onCloseRef.current = onClose;
+	}, [onScanSuccess, onClose]);
 	(0, import_react.useEffect)(() => {
 		if (!isOpen) return;
 		let isMounted = true;
+		let handledScan = false;
 		setScannerError(null);
 		setScannedResult(null);
 		const timer = setTimeout(async () => {
+			if (!isMounted) return;
 			try {
 				const scanner = new Html5Qrcode(containerId, {
 					formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
@@ -44939,12 +46016,17 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 					},
 					aspectRatio: 1
 				}, (decodedText) => {
-					if (!isMounted) return;
+					if (!isMounted || handledScan) return;
+					handledScan = true;
 					triggerHaptic();
 					setScannedResult(decodedText);
-					scanner.stop().catch(console.error).finally(() => {
-						onScanSuccess(decodedText);
-						onClose();
+					scanner.stop().catch(() => {}).finally(() => {
+						try {
+							scanner.clear();
+						} catch {}
+						if (scannerRef.current === scanner) scannerRef.current = null;
+						onScanSuccessRef.current(decodedText);
+						onCloseRef.current();
 					});
 				}, () => {});
 			} catch {
@@ -44955,16 +46037,20 @@ var QrScannerModal = ({ isOpen, onClose, onScanSuccess, onManualConnect }) => {
 		return () => {
 			isMounted = false;
 			clearTimeout(timer);
-			if (scannerRef.current) {
-				if (scannerRef.current.isScanning) scannerRef.current.stop().catch(console.error);
-				scannerRef.current = null;
+			const activeScanner = scannerRef.current;
+			scannerRef.current = null;
+			if (activeScanner) {
+				if (activeScanner.isScanning) activeScanner.stop().catch(() => {}).finally(() => {
+					try {
+						activeScanner.clear();
+					} catch {}
+				});
+				else try {
+					activeScanner.clear();
+				} catch {}
 			}
 		};
-	}, [
-		isOpen,
-		onScanSuccess,
-		onClose
-	]);
+	}, [isOpen]);
 	if (!isOpen) return null;
 	const handleManualSubmit = (e) => {
 		e.preventDefault();
@@ -45198,10 +46284,10 @@ var PrivacyPolicyModal = ({ isOpen, onClose }) => {
 							className: "bg-white/[0.05] rounded-xl p-2 space-y-1",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "text-[11px] font-semibold text-neutral-100",
-								children: "Encrypted Sync"
+								children: "Encrypted Sync & P2P Files"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 								className: "text-[10px] text-neutral-300",
-								children: "When paired, updates travel over encrypted connections (HTTPS/WSS). With AES-256-GCM E2EE enabled, your key is shared only via QR fragment or manual entry and never sent to servers."
+								children: "When paired, notes travel over encrypted connections (HTTPS/WSS). Attached files stream directly device-to-device (WebRTC) with zero server storage and save locally to Downloads/NoteJotter on Android. With AES-256-GCM E2EE enabled, notes, filenames, and file chunks are encrypted with your shared key, which is never sent to servers."
 							})]
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -45246,7 +46332,7 @@ var PrivacyPolicyModal = ({ isOpen, onClose }) => {
 	});
 };
 // src/utils/updater.ts
-var BUILD_APP_VERSION = String("1.0.0").trim().replace(/^v/i, "");
+var BUILD_APP_VERSION = String("1.1.0").trim().replace(/^v/i, "");
 var BUILD_GITHUB_REPO = String("").trim();
 var STORAGE_KEY_REPO = "notejotter_github_repo";
 var STORAGE_KEY_SKIPPED = "notejotter_skipped_version";
@@ -45648,6 +46734,36 @@ var PinModal = ({ isOpen, onClose, onSubmitPin, errorMessage }) => {
 	});
 };
 // src/components/TroubleshootModal.tsx
+function sanitizeRoom(raw) {
+	return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "").slice(0, 24);
+}
+function tryParseInviteLink(raw) {
+	const trimmed = raw.trim();
+	if (!/^(https?|wss?):\/\//i.test(trimmed)) return null;
+	if (!trimmed.includes("?") && !trimmed.includes("#")) return null;
+	try {
+		const httpLike = trimmed.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+		const url = new URL(httpLike);
+		const isHttps = url.protocol === "https:";
+		const explicitHost = (url.searchParams.get("host") || "").trim();
+		const explicitPort = (url.searchParams.get("port") || "").trim();
+		const host = isHttps ? /^https?:\/\//i.test(explicitHost) ? explicitHost : url.origin : explicitHost || url.hostname;
+		const port = isHttps ? url.port || (explicitPort && explicitPort !== "8432" ? explicitPort : "443") : explicitPort || url.port || "8432";
+		const room = sanitizeRoom(url.searchParams.get("room") || "") || void 0;
+		const pin = (url.searchParams.get("pin") || "").replace(/\D/g, "").slice(0, 4) || void 0;
+		const key = extractKeyFromUrl(trimmed) || void 0;
+		if (!room && !pin && !key && !explicitHost && !explicitPort) return null;
+		return {
+			host,
+			port,
+			room,
+			pin,
+			key
+		};
+	} catch {
+		return null;
+	}
+}
 function buildHealthCheckUrl(rawHost, rawPort) {
 	const trimmed = rawHost.trim();
 	if (!trimmed) return null;
@@ -45666,10 +46782,11 @@ function buildHealthCheckUrl(rawHost, rawPort) {
 		return null;
 	}
 }
-var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e2eeEnabled = false, onUpdateTarget, onOpenPrivacy, appVersion = "1.0.0", skippedVersion = "", onCheckForUpdates }) => {
+var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, sessionId = "DEFAULT", e2eeKey = "", e2eeEnabled = false, onUpdateTarget, onOpenPrivacy, appVersion = "1.0.0", skippedVersion = "", onCheckForUpdates }) => {
 	const [testStatus, setTestStatus] = (0, import_react.useState)("idle");
 	const [editIp, setEditIp] = (0, import_react.useState)(lanIp);
 	const [editPort, setEditPort] = (0, import_react.useState)(String(lanPort));
+	const [editRoom, setEditRoom] = (0, import_react.useState)(sessionId !== "DEFAULT" ? sessionId : "");
 	const [editPin, setEditPin] = (0, import_react.useState)(pin);
 	const [editKey, setEditKey] = (0, import_react.useState)(e2eeKey);
 	const [showKey, setShowKey] = (0, import_react.useState)(false);
@@ -45681,6 +46798,7 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e
 		if (isOpen) {
 			setEditIp(lanIp);
 			setEditPort(String(lanPort));
+			setEditRoom(sessionId && sessionId !== "DEFAULT" ? sessionId : "");
 			setEditPin(pin);
 			setEditKey(e2eeKey);
 			setShowKey(false);
@@ -45698,10 +46816,24 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e
 		lanIp,
 		lanPort,
 		pin,
+		sessionId,
 		e2eeKey
 	]);
 	if (!isOpen) return null;
 	const isUrlMode = /^(https?|wss?):\/\//i.test(editIp.trim());
+	const showRoomField = isUrlMode || Boolean(editRoom.trim());
+	const handleAddressChange = (val) => {
+		const parsed = tryParseInviteLink(val);
+		if (parsed) {
+			setEditIp(parsed.host);
+			if (parsed.port) setEditPort(parsed.port);
+			setEditRoom(parsed.room || "");
+			if (parsed.pin) setEditPin(parsed.pin);
+			if (parsed.key) setEditKey(parsed.key);
+			return;
+		}
+		setEditIp(val);
+	};
 	const runNetworkDiagnostic = async () => {
 		const healthUrl = buildHealthCheckUrl(editIp, editPort);
 		if (!healthUrl) {
@@ -45725,9 +46857,10 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e
 	const handleSaveSettings = (e) => {
 		e.preventDefault();
 		if (onUpdateTarget) {
-			const cleanIp = editIp.trim();
+			const parsed = tryParseInviteLink(editIp);
+			const cleanIp = parsed ? parsed.host : editIp.trim();
 			const defaultPort = /^(https|wss):\/\//i.test(cleanIp) ? 443 : 8432;
-			onUpdateTarget(cleanIp, parseInt(editPort.trim(), 10) || defaultPort, editPin.trim(), editKey.trim());
+			onUpdateTarget(cleanIp, parseInt((parsed?.port || editPort).trim(), 10) || defaultPort, (parsed?.pin || editPin).trim(), (parsed?.key !== void 0 ? parsed.key : editKey).trim(), sanitizeRoom(parsed?.room !== void 0 ? parsed.room : editRoom));
 			onClose();
 		}
 	};
@@ -45803,8 +46936,8 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 								type: "text",
 								value: editIp,
-								onChange: (e) => setEditIp(e.target.value),
-								placeholder: "IP or https://",
+								onChange: (e) => handleAddressChange(e.target.value),
+								placeholder: "IP, https://, or link",
 								autoComplete: "off",
 								spellCheck: false,
 								className: "col-span-2 px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
@@ -45816,6 +46949,15 @@ var TroubleshootModal = ({ isOpen, onClose, lanIp, lanPort, pin, e2eeKey = "", e
 								disabled: isUrlMode,
 								className: "col-span-1 px-2 py-1.5 bg-white/[0.07] disabled:opacity-40 rounded-xl font-mono text-[11px] text-white text-center outline-none placeholder:text-neutral-500"
 							})]
+						}),
+						showRoomField && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+							type: "text",
+							value: editRoom,
+							onChange: (e) => setEditRoom(sanitizeRoom(e.target.value)),
+							placeholder: "Room ID (for hosted https://)",
+							autoComplete: "off",
+							spellCheck: false,
+							className: "w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white tracking-wider uppercase outline-none placeholder:text-neutral-500 placeholder:normal-case placeholder:tracking-normal"
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex items-center gap-1.5",
@@ -46184,7 +47326,7 @@ function App() {
 			color: "yellow",
 			fontSize: "base",
 			updatedAt: Date.now(),
-			updatedBy: "ClipSync",
+			updatedBy: "NoteJotter",
 			rev: 1
 		};
 	});
@@ -46230,6 +47372,12 @@ function App() {
 	const e2eeKeyRef = (0, import_react.useRef)(e2eeKey);
 	const e2eeEnabledRef = (0, import_react.useRef)(e2eeEnabled);
 	const remotePcTargetRef = (0, import_react.useRef)(remotePcTarget);
+	const [sharedFiles, setSharedFiles] = (0, import_react.useState)([]);
+	const [fileTransfers, setFileTransfers] = (0, import_react.useState)({});
+	const p2pManagerRef = (0, import_react.useRef)(null);
+	const localOffersRef = (0, import_react.useRef)([]);
+	const lastWireFilesRef = (0, import_react.useRef)([]);
+	const roomScopeRef = (0, import_react.useRef)("");
 	(0, import_react.useEffect)(() => {
 		e2eeKeyRef.current = e2eeKey;
 		decryptWarnedRef.current = false;
@@ -46279,6 +47427,195 @@ function App() {
 		setTimeout(() => {
 			setStatusToast((prev) => prev?.message === message ? null : prev);
 		}, 2500);
+	}, []);
+	const decryptFileOffers = (0, import_react.useCallback)(async (rawFiles) => {
+		const secret = e2eeKeyRef.current;
+		const result = [];
+		for (const f of rawFiles) {
+			if (!f || typeof f.id !== "string" || typeof f.name !== "string") continue;
+			const isLocal = f.senderDeviceId === deviceId;
+			if (isLocal) {
+				const existingLocal = localOffersRef.current.find((l) => l.id === f.id);
+				if (existingLocal) {
+					result.push(existingLocal);
+					continue;
+				}
+				if (!p2pManagerRef.current?.hasLocalFile(f.id)) continue;
+			}
+			const dec = await decryptText(String(f.name || ""), secret);
+			const displayName = dec.ok ? sanitizeFilename(dec.text) : "Encrypted file";
+			result.push({
+				id: f.id,
+				name: displayName,
+				size: Number.isFinite(Number(f.size)) ? Math.max(0, Number(f.size)) : 0,
+				mime: typeof f.mime === "string" ? f.mime : "application/octet-stream",
+				senderDeviceId: String(f.senderDeviceId || ""),
+				senderDeviceName: String(f.senderDeviceName || "Paired device"),
+				createdAt: Number(f.createdAt) || Date.now(),
+				encrypted: Boolean(f.encrypted || dec.wasEncrypted),
+				isLocal
+			});
+		}
+		return result;
+	}, [deviceId]);
+	(0, import_react.useEffect)(() => {
+		const callbacks = {
+			sendSignal: (targetDeviceId, transferId, signal) => {
+				if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
+					type: "rtc:signal",
+					targetDeviceId,
+					transferId,
+					signal
+				}));
+			},
+			sendRequest: (targetDeviceId, fileId, transferId) => {
+				if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
+					type: "file:request",
+					targetDeviceId,
+					fileId,
+					transferId
+				}));
+			},
+			getE2eeSecret: () => ({
+				enabled: Boolean(e2eeEnabledRef.current && isWebCryptoAvailable()),
+				key: e2eeKeyRef.current
+			}),
+			onProgress: (progress) => {
+				setFileTransfers((prev) => ({
+					...prev,
+					[progress.fileId]: progress
+				}));
+			},
+			onNotify: (message, tone) => {
+				showToast(message, tone);
+			}
+		};
+		if (!p2pManagerRef.current) p2pManagerRef.current = new P2pFileManager(callbacks);
+		else p2pManagerRef.current.updateCallbacks(callbacks);
+	}, [showToast]);
+	(0, import_react.useEffect)(() => {
+		return () => {
+			p2pManagerRef.current?.clearAll();
+		};
+	}, []);
+	(0, import_react.useEffect)(() => {
+		if (lastWireFilesRef.current.length === 0) return;
+		let active = true;
+		decryptFileOffers(lastWireFilesRef.current).then((decoded) => {
+			if (active) setSharedFiles(decoded);
+		});
+		return () => {
+			active = false;
+		};
+	}, [e2eeKey, decryptFileOffers]);
+	(0, import_react.useEffect)(() => {
+		const scope = `${sessionId}|${remotePcTarget ? `${remotePcTarget.host}:${remotePcTarget.port}` : "local"}`;
+		if (roomScopeRef.current && roomScopeRef.current !== scope) {
+			p2pManagerRef.current?.clearAll();
+			localOffersRef.current = [];
+			lastWireFilesRef.current = [];
+			setSharedFiles([]);
+			setFileTransfers({});
+		}
+		roomScopeRef.current = scope;
+	}, [sessionId, remotePcTarget]);
+	const handleAttachFiles = (0, import_react.useCallback)(async (fileList) => {
+		if (!isWebRtcSupported()) {
+			showToast("Direct P2P file sharing is unsupported in this browser", "info");
+			return;
+		}
+		const picked = Array.from(fileList || []).filter((f) => Boolean(f));
+		if (picked.length === 0) return;
+		const MAX_OFFERS = 12;
+		const MAX_FILE_BYTES = 10737418240;
+		const availableSlots = Math.max(0, MAX_OFFERS - sharedFiles.length);
+		if (availableSlots === 0) {
+			showToast("Max 12 files attached at once — remove one first", "info");
+			return;
+		}
+		const toAdd = picked.slice(0, availableSlots);
+		const encrypted = Boolean(e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable());
+		const addedOffers = [];
+		let skippedTooLarge = 0;
+		for (const file of toAdd) {
+			if (file.size > MAX_FILE_BYTES) {
+				skippedTooLarge += 1;
+				continue;
+			}
+			const safeName = sanitizeFilename(file.name);
+			let id = `file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+			if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+				const bytes = /* @__PURE__ */ new Uint8Array(6);
+				window.crypto.getRandomValues(bytes);
+				id = "file-" + Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+			}
+			const offer = {
+				id,
+				name: safeName,
+				size: file.size,
+				mime: file.type || "application/octet-stream",
+				senderDeviceId: deviceId,
+				senderDeviceName: deviceInfo.name,
+				createdAt: Date.now(),
+				encrypted,
+				isLocal: true
+			};
+			p2pManagerRef.current?.registerLocalFile(id, file);
+			addedOffers.push(offer);
+			const wireName = await encryptForWire(safeName);
+			if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
+				type: "file:offer",
+				file: {
+					id: offer.id,
+					name: wireName,
+					size: offer.size,
+					mime: offer.mime,
+					encrypted: offer.encrypted
+				}
+			}));
+		}
+		if (addedOffers.length > 0) {
+			localOffersRef.current = [...addedOffers, ...localOffersRef.current].slice(0, MAX_OFFERS);
+			setSharedFiles((prev) => {
+				const addedIds = new Set(addedOffers.map((o) => o.id));
+				return [...addedOffers, ...prev.filter((f) => !addedIds.has(f.id))].slice(0, MAX_OFFERS);
+			});
+			if (!Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN)) showToast("Keep app open — file will appear once connected", "info");
+			else if (addedOffers.length === 1) showToast(`Attached ${addedOffers[0].name} — ready to stream`, "success");
+			else showToast(`Attached ${addedOffers.length} files — ready to stream`, "success");
+		} else if (skippedTooLarge > 0) showToast("File exceeds 10 GB transfer limit", "info");
+	}, [
+		deviceId,
+		deviceInfo.name,
+		encryptForWire,
+		sharedFiles.length,
+		showToast
+	]);
+	const handleRemoveFile = (0, import_react.useCallback)((fileId) => {
+		p2pManagerRef.current?.unregisterLocalFile(fileId);
+		localOffersRef.current = localOffersRef.current.filter((f) => f.id !== fileId);
+		lastWireFilesRef.current = lastWireFilesRef.current.filter((f) => f?.id !== fileId);
+		setSharedFiles((prev) => prev.filter((f) => f.id !== fileId));
+		setFileTransfers((prev) => {
+			if (!(fileId in prev)) return prev;
+			const next = { ...prev };
+			delete next[fileId];
+			return next;
+		});
+		if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({
+			type: "file:remove",
+			fileId
+		}));
+	}, []);
+	const handleDownloadFile = (0, import_react.useCallback)((offer) => {
+		if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+			showToast("Connect to room first to download", "info");
+			return;
+		}
+		p2pManagerRef.current?.requestDownload(offer.id, offer.name, offer.size, offer.senderDeviceId);
+	}, [showToast]);
+	const handleCancelTransfer = (0, import_react.useCallback)((transferId) => {
+		p2pManagerRef.current?.cancelTransfer(transferId);
 	}, []);
 	(0, import_react.useEffect)(() => {
 		safeStorageSet("clipsync_note", JSON.stringify(note));
@@ -46452,6 +47789,21 @@ function App() {
 						note: localNoteToMerge,
 						history: localHistoryToMerge
 					}));
+					if (localOffersRef.current.length > 0 && p2pManagerRef.current) for (const offer of localOffersRef.current) {
+						if (!p2pManagerRef.current.hasLocalFile(offer.id)) continue;
+						const wireName = await encryptForWire(offer.name);
+						if (ws.readyState !== WebSocket.OPEN) break;
+						ws.send(JSON.stringify({
+							type: "file:offer",
+							file: {
+								id: offer.id,
+								name: wireName,
+								size: offer.size,
+								mime: offer.mime,
+								encrypted: Boolean(e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable())
+							}
+						}));
+					}
 					if (heartbeatInterval) clearInterval(heartbeatInterval);
 					heartbeatInterval = setInterval(() => {
 						if (ws.readyState === WebSocket.OPEN) {
@@ -46513,6 +47865,13 @@ function App() {
 							if (msg.clients && Array.isArray(msg.clients)) {
 								const remoteOnly = msg.clients.filter((c) => c.deviceId !== deviceId);
 								setConnectedDevices(remoteOnly);
+							}
+							if (Array.isArray(msg.files)) {
+								lastWireFilesRef.current = msg.files;
+								const decoded = await decryptFileOffers(msg.files);
+								const decodedIds = new Set(decoded.map((f) => f.id));
+								const pendingLocals = localOffersRef.current.filter((l) => !decodedIds.has(l.id) && p2pManagerRef.current?.hasLocalFile(l.id));
+								setSharedFiles([...pendingLocals, ...decoded]);
 							}
 							if (missingKey) showToast("Encrypted session — scan QR or enter E2EE key in Setup", "info");
 							else if (currentPlatform === "android" || isJoiningRemotePc) showToast(isJoiningRemotePc ? "Synced with remote PC" : "Synced with PC", "success");
@@ -46577,6 +47936,16 @@ function App() {
 								showToast(`${msg.deviceName} connected`, "success");
 								triggerHaptic();
 							}
+						} else if (msg.type === "file:sync") {
+							if (Array.isArray(msg.files)) {
+								lastWireFilesRef.current = msg.files;
+								const decoded = await decryptFileOffers(msg.files);
+								setSharedFiles(decoded);
+							}
+						} else if (msg.type === "file:request") {
+							if (typeof msg.fileId === "string" && typeof msg.transferId === "string" && typeof msg.fromDeviceId === "string") p2pManagerRef.current?.handleIncomingRequest(msg.fileId, msg.transferId, msg.fromDeviceId);
+						} else if (msg.type === "rtc:signal") {
+							if (typeof msg.transferId === "string" && typeof msg.fromDeviceId === "string" && msg.signal && typeof msg.signal === "object") p2pManagerRef.current?.handleIncomingSignal(msg.transferId, msg.fromDeviceId, msg.signal);
 						} else if (msg.type === "ping:notify") {
 							playPingChime(soundEnabled);
 							triggerHaptic();
@@ -46625,6 +47994,7 @@ function App() {
 		isElectron,
 		encryptForWire,
 		decryptHistoryList,
+		decryptFileOffers,
 		showToast
 	]);
 	const handleTextChange = (newContent) => {
@@ -46986,7 +48356,7 @@ function App() {
 				if (room) {
 					setSessionId(room);
 					safeStorageSet("clipsync_room", room);
-				} else if (!isHttps) {
+				} else {
 					setSessionId("DEFAULT");
 					safeStorageSet("clipsync_room", "DEFAULT");
 				}
@@ -47129,7 +48499,13 @@ function App() {
 				onOpenLanModal: () => setIsLanModalOpen(true),
 				onOpenTroubleshoot: () => setIsTroubleshootOpen(true),
 				onNewNote: handleNewNote,
-				remoteTypingDevice
+				remoteTypingDevice,
+				sharedFiles,
+				fileTransfers,
+				onAttachFiles: handleAttachFiles,
+				onDownloadFile: handleDownloadFile,
+				onRemoveFile: handleRemoveFile,
+				onCancelTransfer: handleCancelTransfer
 			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AndroidApp, {
 				note,
 				sessionId,
@@ -47148,7 +48524,13 @@ function App() {
 				onOpenTroubleshoot: () => setIsTroubleshootOpen(true),
 				onNewNote: handleNewNote,
 				onOpenPermissions: () => setIsPermissionsOpen(true),
-				remoteTypingDevice
+				remoteTypingDevice,
+				sharedFiles,
+				fileTransfers,
+				onAttachFiles: handleAttachFiles,
+				onDownloadFile: handleDownloadFile,
+				onRemoveFile: handleRemoveFile,
+				onCancelTransfer: handleCancelTransfer
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LanDirectModal, {
 				isOpen: isLanModalOpen,
@@ -47199,19 +48581,24 @@ function App() {
 				lanIp: remotePcTarget ? remotePcTarget.host : lanIp,
 				lanPort: remotePcTarget ? remotePcTarget.port : lanPort,
 				pin,
+				sessionId,
 				e2eeKey,
 				e2eeEnabled: isE2eeActive,
-				onUpdateTarget: (newIp, newPort, newPin, newKey) => {
+				onUpdateTarget: (newIp, newPort, newPin, newKey, newRoom) => {
 					suppressReconnectRef.current = false;
+					const cleanRoom = typeof newRoom === "string" ? sanitizeRoomId(newRoom) : "";
 					if (currentPlatform === "windows" && isElectron && newIp !== lanIp && newIp !== "127.0.0.1") {
 						const hasScheme = /^(https?|wss?):\/\//i.test(newIp);
-						handleJoinRemotePc(hasScheme ? newIp : `${newIp}:${newPort}`, newPin, newKey);
+						handleJoinRemotePc(hasScheme ? newIp : `${newIp}:${newPort}`, newPin, newKey, cleanRoom || void 0);
 						return;
 					}
 					setLanIp(newIp);
 					safeStorageSet("clipsync_lan_ip", newIp);
 					setLanPort(newPort);
 					safeStorageSet("clipsync_lan_port", String(newPort));
+					const resolvedRoom = cleanRoom || "DEFAULT";
+					setSessionId(resolvedRoom);
+					safeStorageSet("clipsync_room", resolvedRoom);
 					if (newPin) {
 						setPin(newPin);
 						safeStorageSet("clipsync_pin", newPin);
@@ -47224,6 +48611,7 @@ function App() {
 						setE2eeEnabled(enable);
 						safeStorageSet("clipsync_e2ee_enabled", String(enable));
 					}
+					setNeedsPairing(false);
 					setWsRetryTrigger((prev) => prev + 1);
 					showToast("Network settings updated", "success");
 				},

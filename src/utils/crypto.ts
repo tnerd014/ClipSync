@@ -217,3 +217,74 @@ export function extractKeyFromCurrentWindow(): string | null {
   if (typeof window === 'undefined') return null;
   return extractKeyFromUrl(window.location.href);
 }
+
+// Fast per-transfer binary AES-256-GCM helpers for WebRTC DataChannel file streaming.
+// Format per chunk: [12-byte random IV][AES-GCM ciphertext + 16-byte auth tag] (zero base64 overhead).
+export async function prepareBinaryAesKey(
+  secret: string,
+  saltBase64Url?: string
+): Promise<{ key: CryptoKey; mode: 'raw' | 'pbkdf2'; salt?: string } | null> {
+  const cleanSecret = (secret || '').trim();
+  if (!cleanSecret || !isWebCryptoAvailable()) return null;
+
+  const rawBytes = isRaw256BitKey(cleanSecret);
+  if (rawBytes) {
+    const key = await importRawAesKey(rawBytes);
+    return { key, mode: 'raw' };
+  }
+
+  let salt: Uint8Array;
+  if (saltBase64Url) {
+    const decoded = base64UrlToBytes(saltBase64Url);
+    if (!decoded || decoded.length !== 16) return null;
+    salt = decoded;
+  } else {
+    const freshSalt = new Uint8Array(16);
+    window.crypto.getRandomValues(freshSalt);
+    salt = freshSalt;
+  }
+  const key = await deriveKeyFromPassphrase(cleanSecret, salt);
+  return { key, mode: 'pbkdf2', salt: bytesToBase64Url(salt) };
+}
+
+export async function encryptBinaryChunk(
+  plainBuffer: ArrayBuffer,
+  key: CryptoKey
+): Promise<ArrayBuffer> {
+  const iv = new Uint8Array(12);
+  window.crypto.getRandomValues(iv);
+  const cipher = await window.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    plainBuffer
+  );
+  const cipherBytes = new Uint8Array(cipher);
+  const out = new Uint8Array(12 + cipherBytes.length);
+  out.set(iv, 0);
+  out.set(cipherBytes, 12);
+  return out.buffer;
+}
+
+export async function decryptBinaryChunk(
+  packetBuffer: ArrayBuffer,
+  key: CryptoKey
+): Promise<Uint8Array | null> {
+  if (packetBuffer.byteLength <= 12 + 16) {
+    // Allow 0-byte edge case only if tag length == 16
+    if (packetBuffer.byteLength < 12 + 16) return null;
+  }
+  try {
+    const bytes = new Uint8Array(packetBuffer);
+    const iv = bytes.subarray(0, 12);
+    const ct = bytes.subarray(12);
+    const plain = await window.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: iv as BufferSource },
+      key,
+      ct as BufferSource
+    );
+    return new Uint8Array(plain);
+  } catch {
+    return null;
+  }
+}
+

@@ -82,6 +82,13 @@ function kickDeviceById(targetDeviceId) {
     }
   }
   if (removed) {
+    if (pruneFilesForDevice('DEFAULT', targetDeviceId)) {
+      const session = getOrCreateSession('DEFAULT');
+      broadcastToSession('DEFAULT', {
+        type: 'file:sync',
+        files: session.files,
+      });
+    }
     const remoteClients = getSessionClients('DEFAULT');
     broadcastToSession('DEFAULT', {
       type: 'presence',
@@ -112,6 +119,7 @@ function getOrCreateSession(sessionId) {
         isDefault: true,
       },
       history: [],
+      files: [],
       deletedIds: new Set(),
       deletedContents: new Set(),
       lastClearedAt: 0,
@@ -119,6 +127,26 @@ function getOrCreateSession(sessionId) {
     sessions.set(normalized, session);
   }
   return session;
+}
+
+function sendToDevice(targetDeviceId, payload) {
+  const json = JSON.stringify(payload);
+  let sent = false;
+  for (const [ws, meta] of clients.entries()) {
+    if (meta.deviceId === targetDeviceId && ws.readyState === WebSocket.OPEN) {
+      ws.send(json);
+      sent = true;
+    }
+  }
+  return sent;
+}
+
+function pruneFilesForDevice(sessionId, deviceId) {
+  const session = getOrCreateSession(sessionId);
+  if (!session.files || session.files.length === 0) return false;
+  const before = session.files.length;
+  session.files = session.files.filter(f => f.senderDeviceId !== deviceId);
+  return session.files.length !== before;
 }
 
 function getSessionClients(sessionId) {
@@ -460,6 +488,7 @@ function startEmbeddedLanServer() {
             pin: session.pin,
             note: session.note,
             history: session.history,
+            files: session.files || [],
             clients: getSessionClients(currentSessionId),
           }));
 
@@ -609,6 +638,77 @@ function startEmbeddedLanServer() {
               history: session.history,
             });
           }
+        } else if (msg.type === 'file:offer') {
+          const session = getOrCreateSession(currentSessionId);
+          const rawFile = msg.file;
+          if (!rawFile || typeof rawFile.id !== 'string' || typeof rawFile.name !== 'string') return;
+          const cleanId = rawFile.id.trim().slice(0, 64);
+          const size = Number(rawFile.size);
+          if (!cleanId || !Number.isFinite(size) || size < 0 || size > 10 * 1024 * 1024 * 1024) return;
+          const offer = {
+            id: cleanId,
+            name: rawFile.name.slice(0, 1024),
+            size: Math.floor(size),
+            mime: typeof rawFile.mime === 'string' ? rawFile.mime.slice(0, 128) : 'application/octet-stream',
+            senderDeviceId: senderMeta.deviceId,
+            senderDeviceName: senderMeta.deviceName || 'Device',
+            createdAt: Date.now(),
+            encrypted: Boolean(rawFile.encrypted),
+          };
+          session.files = [offer, ...(session.files || []).filter(f => f.id !== cleanId)].slice(0, 12);
+          broadcastToSession(currentSessionId, {
+            type: 'file:sync',
+            files: session.files,
+          });
+        } else if (msg.type === 'file:remove') {
+          const session = getOrCreateSession(currentSessionId);
+          const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim() : '';
+          if (!fileId) return;
+          const before = (session.files || []).length;
+          session.files = (session.files || []).filter(
+            f => !(f.id === fileId && (f.senderDeviceId === senderMeta.deviceId || senderMeta.isHost))
+          );
+          if (session.files.length !== before) {
+            broadcastToSession(currentSessionId, {
+              type: 'file:sync',
+              files: session.files,
+            });
+          }
+        } else if (msg.type === 'file:request') {
+          const targetDeviceId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
+          const fileId = typeof msg.fileId === 'string' ? msg.fileId.trim().slice(0, 64) : '';
+          const transferId = typeof msg.transferId === 'string' ? msg.transferId.trim().slice(0, 64) : '';
+          if (!targetDeviceId || !fileId || !transferId || targetDeviceId === senderMeta.deviceId) return;
+          const delivered = sendToDevice(targetDeviceId, {
+            type: 'file:request',
+            fileId,
+            transferId,
+            fromDeviceId: senderMeta.deviceId,
+            fromDeviceName: senderMeta.deviceName || 'Device',
+          });
+          if (!delivered) {
+            ws.send(JSON.stringify({
+              type: 'rtc:signal',
+              transferId,
+              fromDeviceId: targetDeviceId,
+              signal: { kind: 'unavailable', reason: 'Sender is offline' },
+            }));
+          }
+        } else if (msg.type === 'rtc:signal') {
+          const targetDeviceId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId.trim() : '';
+          const transferId = typeof msg.transferId === 'string' ? msg.transferId.trim().slice(0, 64) : '';
+          const signal = msg.signal;
+          if (!targetDeviceId || !transferId || !signal || typeof signal !== 'object') return;
+          if (targetDeviceId === senderMeta.deviceId) return;
+          const allowedKinds = new Set(['offer', 'answer', 'ice', 'cancel', 'unavailable']);
+          if (typeof signal.kind !== 'string' || !allowedKinds.has(signal.kind)) return;
+          if (JSON.stringify(signal).length > 65536) return;
+          sendToDevice(targetDeviceId, {
+            type: 'rtc:signal',
+            transferId,
+            fromDeviceId: senderMeta.deviceId,
+            signal,
+          });
         } else if (msg.type === 'ping:buzz') {
           broadcastToSession(currentSessionId, {
             type: 'ping:notify',
@@ -621,8 +721,25 @@ function startEmbeddedLanServer() {
     });
 
     ws.on('close', () => {
+      const meta = clients.get(ws);
       const wasAuthenticated = clients.delete(ws);
       if (!wasAuthenticated) return;
+      if (meta && meta.deviceId) {
+        let stillOnline = false;
+        for (const [, other] of clients.entries()) {
+          if (other.deviceId === meta.deviceId) {
+            stillOnline = true;
+            break;
+          }
+        }
+        if (!stillOnline && pruneFilesForDevice(currentSessionId, meta.deviceId)) {
+          const session = getOrCreateSession(currentSessionId);
+          broadcastToSession(currentSessionId, {
+            type: 'file:sync',
+            files: session.files,
+          });
+        }
+      }
       const remoteClients = getSessionClients(currentSessionId);
       broadcastToSession(currentSessionId, {
         type: 'presence',
@@ -699,13 +816,46 @@ function createWindow(options = {}) {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
-      webSecurity: false,
+      webSecurity: true,
     },
   };
 
   const nextWindow = new BrowserWindow(windowConfig);
   const previousWindow = mainWindow;
   mainWindow = nextWindow;
+
+  // Guard against untrusted popup windows or frame navigation: open http(s) links in user's browser
+  const openSafeExternal = (rawUrl) => {
+    try {
+      const parsed = new URL(String(rawUrl || ''));
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(parsed.toString()).catch(() => {});
+      }
+    } catch {}
+  };
+
+  nextWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openSafeExternal(url);
+    return { action: 'deny' };
+  });
+
+  nextWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    try {
+      const parsed = new URL(targetUrl);
+      const isLocalApp =
+        parsed.protocol === 'file:' ||
+        (process.env.NODE_ENV === 'development' &&
+          parsed.protocol === 'http:' &&
+          (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+          parsed.port === '3000');
+      if (!isLocalApp) {
+        event.preventDefault();
+        openSafeExternal(targetUrl);
+      }
+    } catch {
+      event.preventDefault();
+    }
+  });
 
   nextWindow.once('ready-to-show', () => {
     nextWindow.show();
