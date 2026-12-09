@@ -18,11 +18,13 @@ import {
 } from 'lucide-react';
 import { FileTransferProgress, SavedFileRecord, SharedFileOffer } from '../types';
 import { formatFileSize, formatSpeed, inferPreviewKind, sanitizeFilename } from '../utils/p2pFiles';
+import { ResolvedTheme } from '../utils/themes';
 
 interface FileAttachmentStripProps {
   files: SharedFileOffer[];
   transfers: Record<string, FileTransferProgress>;
   savedFiles?: Record<string, SavedFileRecord>;
+  theme?: ResolvedTheme;
   onDownload: (file: SharedFileOffer) => void;
   onOpenFile?: (file: SharedFileOffer) => void;
   onRemove: (fileId: string) => void;
@@ -64,6 +66,7 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
   files,
   transfers,
   savedFiles = {},
+  theme,
   onDownload,
   onOpenFile,
   onRemove,
@@ -71,9 +74,15 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
 }) => {
   if (!files || files.length === 0) return null;
 
+  const isDark = Boolean(theme?.isDark);
+
   return (
     <div
-      className="max-h-32 overflow-y-auto px-3.5 py-1.5 bg-[#f5ecc0]/90 border-t border-[#e2d69b]/80 space-y-1 z-10 select-none"
+      className="max-h-32 overflow-y-auto px-3.5 py-1.5 border-t space-y-1 z-10 select-none"
+      style={{
+        backgroundColor: theme?.stripBg || 'rgba(245, 236, 192, 0.9)',
+        borderColor: theme?.stripBorder || 'rgba(226, 214, 155, 0.8)',
+      }}
       aria-label="Attached files"
     >
       {files.map((file) => {
@@ -89,6 +98,16 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
         const speedLabel = tx?.speedBps ? formatSpeed(tx.speedBps) : '';
         const previewKind = inferPreviewKind(file.mime, safeName);
         const canTapRowToOpen = Boolean(onOpenFile && !isActive && (file.isLocal || isSaved));
+        const electronApi = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+        const dragRef =
+          electronApi?.startFileDrag && !isActive
+            ? saved?.electronSavedId
+              ? { savedId: saved.electronSavedId }
+              : file.isLocal && file.localSourceKind === 'electron' && file.localSourceId
+                ? { sharedId: file.localSourceId }
+                : null
+            : null;
+        const canDragOut = Boolean(dragRef);
 
         const handleOpen = () => {
           if (onOpenFile) {
@@ -99,7 +118,22 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
         return (
           <div
             key={file.id}
-            className="rounded-lg bg-[#fbf5cd]/90 border border-[#e2d69b] px-2.5 py-1.5 shadow-[0_1px_0_rgba(69,35,21,0.04)]"
+            draggable={canDragOut}
+            onDragStart={
+              canDragOut && dragRef
+                ? (e) => {
+                    e.preventDefault();
+                    electronApi.startFileDrag(dragRef);
+                  }
+                : undefined
+            }
+            className={`rounded-lg border px-2.5 py-1.5 shadow-[0_1px_0_rgba(0,0,0,0.04)] ${
+              canDragOut ? 'cursor-grab active:cursor-grabbing' : ''
+            }`}
+            style={{
+              backgroundColor: theme?.stripCardBg || 'rgba(251, 245, 205, 0.9)',
+              borderColor: theme?.stripBorder || '#e2d69b',
+            }}
           >
             <div className="flex items-center gap-2 min-w-0">
               <div
@@ -116,29 +150,48 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
                       }
                     : undefined
                 }
-                title={canTapRowToOpen ? `Open ${safeName}` : safeName}
+                title={
+                  canDragOut
+                    ? `Click to open · Drag out to drop anywhere`
+                    : canTapRowToOpen
+                      ? `Open ${safeName}`
+                      : safeName
+                }
                 className={`flex items-center gap-2 flex-1 min-w-0 rounded-md transition-opacity ${
                   canTapRowToOpen ? 'cursor-pointer hover:opacity-80 active:opacity-70' : ''
                 }`}
               >
-                <div className="w-6 h-6 rounded-md bg-[#452315]/[0.08] flex items-center justify-center shrink-0 text-[#6e3b26]">
+                <div
+                  className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
+                    isDark ? 'bg-white/10 text-neutral-200' : 'bg-black/[0.06]'
+                  }`}
+                  style={!isDark ? { color: theme?.footerIcon || '#6e3b26' } : undefined}
+                >
                   <Icon className="w-3.5 h-3.5 stroke-[1.8]" />
                 </div>
 
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-1 min-w-0">
-                    <span className="text-[11px] font-medium text-[#2b170e] truncate leading-tight">
+                    <span
+                      className="text-[11px] font-medium truncate leading-tight"
+                      style={{ color: theme?.stripText || '#2b170e' }}
+                    >
                       {safeName}
                     </span>
                     {file.encrypted && (
                       <Lock
-                        className="w-2.5 h-2.5 text-emerald-700 shrink-0 stroke-[2.2]"
+                        className={`w-2.5 h-2.5 shrink-0 stroke-[2.2] ${
+                          isDark ? 'text-emerald-400' : 'text-emerald-700'
+                        }`}
                         aria-label="End-to-end encrypted"
                       />
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 text-[10px] text-[#6e3b26]/80 leading-tight truncate">
+                  <div
+                    className="flex items-center gap-1.5 text-[10px] leading-tight truncate"
+                    style={{ color: theme?.stripMuted || 'rgba(110, 59, 38, 0.8)' }}
+                  >
                     <span className="font-mono tabular-nums">{formatFileSize(file.size)}</span>
                     <span aria-hidden="true">·</span>
                     <span className="truncate">

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Flashlight,
@@ -102,6 +103,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const [scannerError, setScannerError] = useState<string | null>(null);
   const [invalidQrNotice, setInvalidQrNotice] = useState<string | null>(null);
   const [manualInput, setManualInput] = useState('');
+  const [scannerTab, setScannerTab] = useState<'scan' | 'manual'>('scan');
   const [scanSummary, setScanSummary] = useState<ParsedScanSummary | null>(null);
   const [scanStartedAt, setScanStartedAt] = useState<number>(0);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
@@ -332,134 +334,176 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const activePhase = freshFeedback?.phase || 'connecting';
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/70 backdrop-blur-sm animate-in fade-in"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-[270px] bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between px-0.5">
-          <span className="w-6" aria-hidden="true" />
-          <span className="text-xs font-semibold text-neutral-100 tracking-tight">
-            {scanSummary ? 'Connecting...' : 'Scan Pairing QR'}
-          </span>
-          {torchSupported && !scanSummary ? (
-            <button
-              type="button"
-              onClick={handleToggleTorch}
-              title={torchOn ? 'Turn off light' : 'Turn on light'}
-              className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                torchOn ? 'bg-white/25 text-amber-200' : 'bg-white/10 text-neutral-300 hover:bg-white/15'
-              }`}
-            >
-              <Flashlight className="w-3 h-3" />
-            </button>
-          ) : (
-            <span className="w-6" aria-hidden="true" />
-          )}
+    <div className="fixed inset-0 z-50 bg-black text-neutral-100 select-none flex flex-col animate-in fade-in duration-150">
+      {/* Full-Bleed Live Camera Background */}
+      {!scanSummary && cameraState !== 'error' && (
+        <div className="absolute inset-0 overflow-hidden bg-black nj-qr-viewport">
+          <div id={containerId} className="w-full h-full" />
         </div>
+      )}
 
-        {!scanSummary ? (
-          <>
-            {cameraState !== 'error' ? (
-              <div className="relative w-full aspect-square bg-black rounded-xl overflow-hidden flex items-center justify-center">
-                <div id={containerId} className="w-full h-full object-cover" />
+      {/* Floating Top Bar */}
+      <div className="relative z-20 flex items-center justify-between px-4 pt-4 pb-3 bg-gradient-to-b from-black/75 via-black/35 to-transparent">
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Back"
+          className="w-9 h-9 rounded-full bg-black/40 hover:bg-black/60 active:scale-95 backdrop-blur-md flex items-center justify-center text-white transition-all cursor-pointer"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </button>
+        <span className="text-sm font-semibold text-white tracking-tight">
+          {scanSummary ? 'Connecting' : 'Scan Pairing QR'}
+        </span>
+        <span className="w-9" aria-hidden="true" />
+      </div>
 
-                {/* Corner targeting frame + animated scan guide */}
-                {cameraState === 'scanning' && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                    <div className="relative w-44 h-44">
-                      <span className="absolute top-0 left-0 w-5 h-5 border-t-2 border-l-2 border-emerald-400 rounded-tl-lg" />
-                      <span className="absolute top-0 right-0 w-5 h-5 border-t-2 border-r-2 border-emerald-400 rounded-tr-lg" />
-                      <span className="absolute bottom-0 left-0 w-5 h-5 border-b-2 border-l-2 border-emerald-400 rounded-bl-lg" />
-                      <span className="absolute bottom-0 right-0 w-5 h-5 border-b-2 border-r-2 border-emerald-400 rounded-br-lg" />
-                      <div className="absolute inset-x-3 top-1/2 -translate-y-1/2 h-px bg-emerald-400/75 shadow-[0_0_8px_rgba(52,211,153,0.9)] animate-pulse" />
-                    </div>
-                  </div>
-                )}
-
-                {/* Starting camera indicator */}
-                {cameraState === 'starting' && (
-                  <div className="absolute inset-0 bg-neutral-950/85 flex flex-col items-center justify-center gap-2 text-neutral-300">
-                    <Loader2 className="w-5 h-5 animate-spin text-emerald-400" />
-                    <span className="text-[11px] font-medium">Starting camera...</span>
-                  </div>
-                )}
-
-                {/* Live bottom pill inside viewfinder */}
-                {cameraState === 'scanning' && (
-                  <div className="pointer-events-none absolute bottom-2 inset-x-2 flex justify-center">
-                    <span
-                      className={`px-2.5 py-0.5 rounded-full text-[10px] font-medium backdrop-blur-md ${
-                        invalidQrNotice
-                          ? 'bg-amber-950/90 text-amber-200 border border-amber-400/30'
-                          : 'bg-black/65 text-neutral-100'
-                      }`}
-                    >
-                      {invalidQrNotice || 'Aim at PC QR code'}
-                    </span>
-                  </div>
-                )}
+      {!scanSummary ? (
+        <>
+          {/* Center Stage: Single Clean Viewfinder or Manual Paste */}
+          <div className="relative z-10 flex-1 flex flex-col items-center justify-center px-6">
+            {scannerTab === 'manual' ? (
+              <div className="w-full max-w-sm rounded-3xl bg-[#1c1c1e]/92 backdrop-blur-xl border border-white/10 p-5 space-y-4 shadow-2xl">
+                <div className="space-y-1 text-center">
+                  <p className="text-sm font-semibold text-white">Paste Invite Link or PC IP</p>
+                  <p className="text-xs text-neutral-400">
+                    Copy the invite link from NoteJotter on your PC or enter its local IP address.
+                  </p>
+                </div>
+                <form onSubmit={handleManualSubmit} className="space-y-3">
+                  <input
+                    type="text"
+                    value={manualInput}
+                    onChange={(e) => setManualInput(e.target.value)}
+                    placeholder="192.168.1.10 or https://..."
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoFocus
+                    className="w-full px-3.5 py-3 bg-white/[0.08] text-xs text-white rounded-2xl font-mono outline-none focus:bg-white/[0.12] placeholder:text-neutral-500 transition-colors"
+                  />
+                  {invalidQrNotice && (
+                    <p className="text-xs text-amber-300 text-center">{invalidQrNotice}</p>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={!manualInput.trim()}
+                    className="w-full py-2.5 rounded-2xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 active:scale-[0.98] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <span>Connect</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
               </div>
-            ) : (
-              <div className="rounded-xl bg-white/[0.06] p-3 text-center space-y-1.5">
-                <AlertTriangle className="w-5 h-5 text-amber-300 mx-auto" />
-                <p className="text-[11px] font-medium text-amber-200">{scannerError}</p>
-                <p className="text-[10px] text-neutral-400 leading-snug">
-                  Enable camera access in Android settings, or paste your PC&apos;s invite link below.
+            ) : cameraState === 'error' ? (
+              <div className="w-full max-w-xs rounded-3xl bg-[#1c1c1e]/92 backdrop-blur-xl border border-white/10 p-5 text-center space-y-3 shadow-2xl">
+                <AlertTriangle className="w-7 h-7 text-amber-300 mx-auto" />
+                <p className="text-sm font-medium text-amber-200">{scannerError}</p>
+                <p className="text-xs text-neutral-400 leading-relaxed">
+                  Enable camera access in Android settings, or switch to Paste Link below.
                 </p>
                 <button
                   type="button"
                   onClick={handleScanAgain}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 mt-1 rounded-lg bg-white/10 hover:bg-white/15 text-[10px] font-medium text-neutral-200 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white cursor-pointer"
                 >
-                  <RefreshCw className="w-2.5 h-2.5" />
+                  <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry Camera</span>
                 </button>
               </div>
+            ) : (
+              <>
+                {/* Single Crisp Smart-Scanner Frame with Vignette */}
+                <div className="relative w-60 h-60 sm:w-64 sm:h-64 rounded-3xl shadow-[0_0_0_9999px_rgba(0,0,0,0.52)] pointer-events-none">
+                  <span className="absolute -top-0.5 -left-0.5 w-8 h-8 border-t-[3px] border-l-[3px] border-white rounded-tl-2xl" />
+                  <span className="absolute -top-0.5 -right-0.5 w-8 h-8 border-t-[3px] border-r-[3px] border-white rounded-tr-2xl" />
+                  <span className="absolute -bottom-0.5 -left-0.5 w-8 h-8 border-b-[3px] border-l-[3px] border-white rounded-bl-2xl" />
+                  <span className="absolute -bottom-0.5 -right-0.5 w-8 h-8 border-b-[3px] border-r-[3px] border-white rounded-br-2xl" />
+                  {cameraState === 'scanning' && (
+                    <div className="absolute inset-x-4 top-1/2 -translate-y-1/2 h-0.5 bg-emerald-400/80 shadow-[0_0_12px_rgba(52,211,153,0.95)] animate-pulse rounded-full" />
+                  )}
+                  {cameraState === 'starting' && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-neutral-200">
+                      <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+                      <span className="text-xs font-medium">Starting camera...</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Caption & Flashlight below frame (Smart Scanner style) */}
+                <p
+                  className={`mt-6 text-xs text-center max-w-[240px] leading-snug ${
+                    invalidQrNotice
+                      ? 'text-amber-300 font-medium'
+                      : 'text-white/90 drop-shadow'
+                  }`}
+                >
+                  {invalidQrNotice || 'Align the PC QR code within the frame to scan'}
+                </p>
+
+                {torchSupported && (
+                  <button
+                    type="button"
+                    onClick={handleToggleTorch}
+                    title={torchOn ? 'Turn off flashlight' : 'Turn on flashlight'}
+                    aria-label="Toggle flashlight"
+                    className={`mt-6 w-11 h-11 rounded-full flex items-center justify-center backdrop-blur-md transition-all active:scale-95 cursor-pointer ${
+                      torchOn
+                        ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-300/50'
+                        : 'bg-black/40 text-white/90 hover:bg-black/60'
+                    }`}
+                  >
+                    <Flashlight className="w-5 h-5" />
+                  </button>
+                )}
+              </>
             )}
+          </div>
 
-            <p className="text-[10px] text-neutral-400 text-center leading-tight px-1">
-              Hold steady 15–25 cm from the screen. Camera runs on-device only — nothing is saved.
-            </p>
-
-            <form onSubmit={handleManualSubmit} className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={manualInput}
-                onChange={(e) => setManualInput(e.target.value)}
-                placeholder="Paste invite link or IP..."
-                autoComplete="off"
-                spellCheck={false}
-                className="flex-1 min-w-0 px-2.5 py-1.5 bg-white/[0.07] text-[11px] text-white rounded-xl font-mono outline-none placeholder:text-neutral-500"
-              />
-              <button
-                type="submit"
-                disabled={!manualInput.trim()}
-                title="Connect"
-                className="p-1.5 bg-white/15 hover:bg-white/25 disabled:opacity-30 text-white rounded-xl transition-all cursor-pointer shrink-0"
+          {/* Bottom Mode Bar (Scan QR | Paste Link) */}
+          <div className="relative z-20 bg-gradient-to-t from-black/95 via-black/75 to-transparent px-6 pt-5 pb-7 flex items-center justify-center gap-10">
+            <button
+              type="button"
+              onClick={() => setScannerTab('scan')}
+              className="flex flex-col items-center gap-1.5 cursor-pointer"
+            >
+              <span
+                className={`text-xs font-semibold tracking-tight transition-colors ${
+                  scannerTab === 'scan' ? 'text-emerald-400' : 'text-white/70 hover:text-white'
+                }`}
               >
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            </form>
-
-            {invalidQrNotice && cameraState === 'error' && (
-              <p className="text-[10px] text-amber-300 text-center">{invalidQrNotice}</p>
-            )}
+                Scan QR
+              </span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full transition-opacity ${
+                  scannerTab === 'scan' ? 'bg-emerald-400 opacity-100' : 'opacity-0'
+                }`}
+              />
+            </button>
 
             <button
               type="button"
-              onClick={onClose}
-              className="w-full py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer"
+              onClick={() => setScannerTab('manual')}
+              className="flex flex-col items-center gap-1.5 cursor-pointer"
             >
-              Close
+              <span
+                className={`text-xs font-semibold tracking-tight transition-colors ${
+                  scannerTab === 'manual' ? 'text-emerald-400' : 'text-white/70 hover:text-white'
+                }`}
+              >
+                Paste Link
+              </span>
+              <span
+                className={`w-1.5 h-1.5 rounded-full transition-opacity ${
+                  scannerTab === 'manual' ? 'bg-emerald-400 opacity-100' : 'opacity-0'
+                }`}
+              />
             </button>
-          </>
-        ) : (
-          /* LIVE POST-SCAN PAIRING STEPPER */
-          <div className="space-y-2.5">
+          </div>
+        </>
+      ) : (
+        /* LIVE POST-SCAN PAIRING STEPPER */
+        <div className="relative z-20 flex-1 flex items-center justify-center p-5">
+          <div className="w-full max-w-sm bg-[#1c1c1e]/95 backdrop-blur-xl border border-white/10 rounded-3xl p-5 space-y-3 shadow-2xl">
             {/* Step 1: Confirmed QR details */}
             <div className="rounded-xl bg-white/[0.06] p-2.5 space-y-1.5">
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
@@ -626,8 +670,8 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                 </button>
               )}
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 };

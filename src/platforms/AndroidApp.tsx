@@ -22,6 +22,7 @@ import { triggerHaptic } from '../utils/device';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 import { FilesHistoryList } from '../components/FilesHistoryList';
+import { ResolvedTheme, resolveTheme } from '../utils/themes';
 
 interface AndroidAppProps {
   note: NoteState;
@@ -52,6 +53,7 @@ interface AndroidAppProps {
   onOpenFile?: (file: SharedFileOffer) => void;
   onRemoveFile?: (fileId: string) => void;
   onCancelTransfer?: (transferId: string) => void;
+  theme?: ResolvedTheme;
 }
 
 export const AndroidApp: React.FC<AndroidAppProps> = ({
@@ -80,7 +82,9 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
   onOpenFile,
   onRemoveFile,
   onCancelTransfer,
+  theme: themeProp,
 }) => {
+  const theme = themeProp || resolveTheme('notepad', 'default');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [copied, setCopied] = useState(false);
@@ -176,9 +180,19 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
   );
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#2a1309] select-none pb-[env(safe-area-inset-bottom,0px)]">
-      {/* 1. MINIMALIST SWIFTUI HEADER ON WARM LEATHER */}
-      <header className="relative z-20 flex items-center justify-between px-3 py-2 bg-gradient-to-b from-[#452315] to-[#281107] border-b border-black/40 shadow-sm">
+    <div
+      className="h-screen w-screen overflow-hidden flex flex-col select-none pb-[env(safe-area-inset-bottom,0px)] transition-colors duration-200"
+      style={{ backgroundColor: theme.paperBg }}
+    >
+      {/* 1. MINIMALIST SWIFTUI HEADER */}
+      <header
+        className="relative z-20 flex items-center justify-between px-3 py-2 border-b shadow-sm transition-colors duration-200"
+        style={{
+          background: theme.headerBg,
+          color: theme.headerText,
+          borderColor: theme.headerBorder,
+        }}
+      >
         {/* Left Action Capsule: SwiftUI Minimalist Segmented Pill */}
         <div className="flex items-center gap-0.5 p-0.5 bg-black/25 backdrop-blur-md rounded-full z-10 shrink-0">
           <button
@@ -239,14 +253,9 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
 
         {/* Center Title */}
         <div className="flex-1 text-center px-2 truncate pointer-events-none">
-          <h1 className="text-sm sm:text-base font-semibold text-[#faf3e0]/95 tracking-tight truncate font-serif">
+          <h1 className="text-sm sm:text-base font-semibold text-current tracking-tight truncate font-serif">
             Notes
           </h1>
-          {remoteTypingDevice && (
-            <p className="text-[10px] text-[#faf3e0]/70 font-sans animate-pulse leading-none">
-              {remoteTypingDevice} typing...
-            </p>
-          )}
         </div>
 
         {/* Right Action: SwiftUI Circular Capsule (Delete/Clear Note) */}
@@ -262,25 +271,45 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
         </div>
       </header>
 
-      {/* 2. CANARY YELLOW LINED LEGAL PAD BODY */}
-      <main className="relative flex-1 flex flex-col overflow-hidden bg-[#fbf5cd] text-neutral-900 shadow-inner">
-        <div className="flex items-center justify-between px-6 pt-2.5 pb-1 border-b border-[#e5dcab]/80 text-xs">
-          <span className="font-serif font-semibold text-[#991b1b] tracking-tight text-xs">
+      {/* 2. PAPER BODY */}
+      <main
+        className="relative flex-1 flex flex-col overflow-hidden shadow-inner transition-colors duration-200"
+        style={{ backgroundColor: theme.paperBg, color: theme.paperText }}
+      >
+        <div
+          className="flex items-center justify-between px-6 pt-2.5 pb-1 border-b text-xs"
+          style={{ borderColor: theme.borderSubtle }}
+        >
+          <span
+            className="font-serif font-semibold tracking-tight text-xs"
+            style={{ color: theme.dateAccent }}
+          >
             Today
           </span>
-          <span className="text-[#854d0e]/80 font-sans text-[11px] tracking-tight">
+          <span className="font-sans text-[11px] tracking-tight" style={{ color: theme.dateMuted }}>
             {formattedDateTime}
           </span>
         </div>
 
         <div className="relative flex-1 flex overflow-hidden">
-          <div className="absolute top-0 bottom-0 left-[44px] w-px bg-red-400/35 pointer-events-none z-10" />
+          {theme.showMarginRule && (
+            <div
+              className="absolute top-0 bottom-0 left-[44px] w-px pointer-events-none z-10"
+              style={{ backgroundColor: theme.marginRuleColor }}
+            />
+          )}
 
           <div
-            className="flex-1 h-full w-full overflow-y-auto px-4 pl-[54px] pr-4 py-2 relative"
-            style={{
-              background: 'repeating-linear-gradient(to bottom, transparent, transparent 27px, rgba(148, 163, 184, 0.32) 27px, rgba(148, 163, 184, 0.32) 28px)',
-            }}
+            className={`flex-1 h-full w-full overflow-y-auto py-2 relative ${
+              theme.showMarginRule ? 'pl-[54px] pr-4' : 'px-5'
+            }`}
+            style={
+              theme.showLines
+                ? {
+                    background: `repeating-linear-gradient(to bottom, transparent, transparent 27px, ${theme.lineColor} 27px, ${theme.lineColor} 28px)`,
+                  }
+                : undefined
+            }
           >
             <textarea
               ref={textareaRef}
@@ -290,7 +319,10 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
                 onTextChange(e.target.value);
               }}
               placeholder="Write your note or paste text here... Syncs instantly with PC"
-              className="w-full h-full min-h-[300px] bg-transparent resize-none border-none outline-none font-['Patrick_Hand',cursive,sans-serif] text-[20px] text-[#1c1917] placeholder:text-[#a8a29e] select-text focus:ring-0 leading-[28px]"
+              className={`w-full h-full min-h-[300px] bg-transparent resize-none border-none outline-none select-text focus:ring-0 leading-[28px] ${
+                theme.style === 'notepad' ? 'text-[20px]' : 'text-[16px]'
+              }`}
+              style={{ color: theme.paperText, fontFamily: theme.fontFamily }}
               autoFocus
               spellCheck="false"
             />
@@ -333,6 +365,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
             files={sharedFiles}
             transfers={fileTransfers}
             savedFiles={savedFiles}
+            theme={theme}
             onDownload={onDownloadFile}
             onOpenFile={onOpenFile}
             onRemove={onRemoveFile}
@@ -341,12 +374,19 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
         )}
 
         {/* 3. SWIFTUI MINIMALIST BOTTOM TOOLBAR */}
-        <footer className="relative z-20 flex items-center justify-around px-4 py-2 bg-[#fbf5cd] border-t border-[#e8dfb0]/80">
+        <footer
+          className="relative z-20 flex items-center justify-around px-4 py-2 border-t transition-colors duration-200"
+          style={{
+            backgroundColor: theme.footerBg,
+            borderColor: theme.borderSubtle,
+            color: theme.footerIcon,
+          }}
+        >
           <button
             onClick={handlePrevNote}
             disabled={history.length === 0 || historyIndex >= history.length - 1}
             title="Previous Note"
-            className="w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             <ChevronLeft className="w-5 h-5 stroke-[1.8]" />
           </button>
@@ -357,7 +397,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
               setShowHistorySheet(true);
             }}
             title="History"
-            className="relative w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+            className="relative w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
           >
             <Mail className="w-[18px] h-[18px] stroke-[1.8]" />
             {history.length > 0 && (
@@ -372,7 +412,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
               onNewNote();
             }}
             title="New Note"
-            className="w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+            className="w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
           >
             <Plus className="w-5 h-5 stroke-[2]" />
           </button>
@@ -381,7 +421,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
             onClick={handleNextNote}
             disabled={historyIndex <= 0}
             title="Next Note"
-            className="w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             <ChevronRight className="w-5 h-5 stroke-[1.8]" />
           </button>
@@ -398,7 +438,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
                 }
               }}
               title="Attach file (direct P2P)"
-              className="relative w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+              className="relative w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
             >
               <Paperclip className="w-[17px] h-[17px] stroke-[1.8]" />
               {sharedFiles.length > 0 && (
@@ -411,7 +451,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
             onClick={handleCopy}
             disabled={!note.content.trim()}
             title="Copy"
-            className="w-8 h-8 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             {copied ? <Check className="w-4 h-4 text-emerald-700 stroke-[2.2]" /> : <Copy className="w-4 h-4 stroke-[1.8]" />}
           </button>
@@ -425,7 +465,8 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           onClick={() => setShowHistorySheet(false)}
         >
           <aside
-            className="w-[275px] max-w-[82vw] h-full flex flex-col bg-gradient-to-b from-[#452315] via-[#34180c] to-[#240f06] border-l border-black/40 shadow-2xl p-3.5 text-[#faf3e0] space-y-3 animate-in slide-in-from-right duration-200"
+            className="w-[275px] max-w-[82vw] h-full flex flex-col border-l border-black/40 shadow-2xl p-3.5 space-y-3 animate-in slide-in-from-right duration-200"
+            style={{ background: theme.sidebarBg, color: theme.sidebarText }}
             onClick={(e) => e.stopPropagation()}
           >
             {/* Sidebar Header: Notes / Files Tabs + Pill Actions */}

@@ -26,6 +26,7 @@ import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProg
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 import { FilesHistoryList } from '../components/FilesHistoryList';
+import { ResolvedTheme, resolveTheme } from '../utils/themes';
 
 interface WindowsAppProps {
   note: NoteState;
@@ -61,6 +62,7 @@ interface WindowsAppProps {
   onRemoveFile?: (fileId: string) => void;
   onCancelTransfer?: (transferId: string) => void;
   isInternetRoom?: boolean;
+  theme?: ResolvedTheme;
 }
 
 export const WindowsApp: React.FC<WindowsAppProps> = ({
@@ -91,7 +93,9 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   onRemoveFile,
   onCancelTransfer,
   isInternetRoom = false,
+  theme: themeProp,
 }) => {
+  const theme = themeProp || resolveTheme('notepad', 'default');
   const [copied, setCopied] = useState(false);
   const [pasted, setPasted] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
@@ -296,16 +300,25 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
 
   return (
     <div
-      className={`h-screen w-screen overflow-hidden flex flex-col bg-[#2b170e] select-none font-sans shadow-2xl transition-all duration-200 ${
-        isPinned ? 'border border-white/20' : 'border border-[#3e2215]'
+      className={`h-screen w-screen overflow-hidden flex flex-col select-none font-sans shadow-2xl transition-all duration-200 border ${
+        isPinned ? 'border-white/20' : ''
       }`}
+      style={{
+        backgroundColor: theme.paperBg,
+        borderColor: isPinned ? undefined : theme.headerBorder,
+      }}
     >
       {/* 1. MINIMALIST SWIFTUI HEADER (Draggable Titlebar + Native Windows 11 Overlay Space) */}
       <header
-        className={`relative z-30 flex items-center justify-between bg-gradient-to-b from-[#452315] to-[#281107] border-b border-black/40 shadow-sm ${
+        className={`relative z-30 flex items-center justify-between border-b shadow-sm transition-colors duration-200 ${
           isWidgetMode ? 'h-[36px] pl-2' : 'h-[38px] pl-2.5'
         } ${isElectron && !isWidgetMode ? 'pr-[138px]' : 'pr-2'}`}
-        style={{ WebkitAppRegion: 'drag' } as any}
+        style={{
+          WebkitAppRegion: 'drag',
+          background: theme.headerBg,
+          color: theme.headerText,
+          borderColor: theme.headerBorder,
+        } as any}
         onDoubleClick={handleMaximize}
       >
         {/* Left Section: SwiftUI Minimalist Segmented Pill */}
@@ -320,14 +333,14 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                 ? `Internet Room: ${sessionId} | PIN: ${pin}`
                 : `LAN: ${lanIp}:${lanPort} | PIN: ${pin}`
             }
-            className={`flex items-center justify-center gap-1 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/95 text-[11px] font-medium tracking-tight transition-all cursor-pointer ${
+            className={`flex items-center justify-center gap-1 hover:bg-black/10 active:scale-95 rounded-full text-current text-[11px] font-medium tracking-tight transition-all cursor-pointer ${
               isWidgetMode ? 'w-6 h-6 p-0' : 'px-2.5 py-0.5 max-w-[135px]'
             }`}
           >
             {isInternetRoom ? (
-              <Globe className="w-3 h-3 text-sky-300 stroke-[1.9] shrink-0" />
+              <Globe className="w-3 h-3 text-sky-400 stroke-[1.9] shrink-0" />
             ) : (
-              <QrCode className="w-3 h-3 text-[#faf3e0]/80 stroke-[1.8] shrink-0" />
+              <QrCode className="w-3 h-3 opacity-80 stroke-[1.8] shrink-0" />
             )}
             {!isWidgetMode && (
               <span className="font-mono text-[11px] truncate">{displayLanLabel}</span>
@@ -357,14 +370,9 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           style={{ WebkitAppRegion: 'drag' } as any}
         >
           {!isWidgetMode && (
-            <h1 className="text-sm font-semibold text-[#faf3e0]/95 tracking-tight truncate font-serif pointer-events-none select-none">
+            <h1 className="text-sm font-semibold text-current tracking-tight truncate font-serif pointer-events-none select-none">
               Notes
             </h1>
-          )}
-          {remoteTypingDevice && !isWidgetMode && (
-            <p className="text-[9px] text-[#faf3e0]/70 font-sans animate-pulse pointer-events-none leading-none">
-              {remoteTypingDevice} typing...
-            </p>
           )}
         </div>
 
@@ -448,9 +456,10 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
         </div>
       </header>
 
-      {/* 2. CANARY YELLOW LINED LEGAL PAD BODY */}
+      {/* 2. PAPER BODY */}
       <main
-        className="relative flex-1 flex flex-col overflow-hidden bg-[#fbf5cd] text-neutral-900 shadow-inner"
+        className="relative flex-1 flex flex-col overflow-hidden shadow-inner transition-colors duration-200"
+        style={{ backgroundColor: theme.paperBg, color: theme.paperText }}
         onDragEnter={(e) => {
           if (!onAttachFiles) return;
           if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
@@ -511,33 +520,53 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           }}
         />
         {!isWidgetMode && (
-          <div className="flex items-center justify-between px-6 pt-2.5 pb-1 border-b border-[#e5dcab]/80 text-xs">
+          <div
+            className="flex items-center justify-between px-6 pt-2.5 pb-1 border-b text-xs"
+            style={{ borderColor: theme.borderSubtle }}
+          >
             <div className="flex items-center gap-2">
-              <span className="font-serif font-semibold text-[#991b1b] tracking-tight text-xs">
+              <span
+                className="font-serif font-semibold tracking-tight text-xs"
+                style={{ color: theme.dateAccent }}
+              >
                 Today
               </span>
               {isPinned && (
-                <span className="flex items-center gap-1 text-[10px] font-medium text-[#6e3b26] bg-black/[0.06] px-2 py-0.5 rounded-full">
+                <span
+                  className="flex items-center gap-1 text-[10px] font-medium bg-black/[0.06] px-2 py-0.5 rounded-full"
+                  style={{ color: theme.footerIcon }}
+                >
                   <Pin className="w-2.5 h-2.5 rotate-45" />
                   <span>Pinned</span>
                 </span>
               )}
             </div>
-            <span className="text-[#854d0e]/80 font-sans text-[11px] tracking-tight">
+            <span className="font-sans text-[11px] tracking-tight" style={{ color: theme.dateMuted }}>
               {formattedDateTime}
             </span>
           </div>
         )}
 
-        {/* Lined Paper Canvas with Left Red Margin Rule */}
+        {/* Lined Paper Canvas with Optional Left Red Margin Rule */}
         <div className="relative flex-1 flex overflow-hidden">
-          <div className="absolute top-0 bottom-0 left-[44px] w-px bg-red-400/35 pointer-events-none z-10" />
+          {theme.showMarginRule && (
+            <div
+              className="absolute top-0 bottom-0 left-[44px] w-px pointer-events-none z-10"
+              style={{ backgroundColor: theme.marginRuleColor }}
+            />
+          )}
 
           <div
-            className="flex-1 h-full w-full overflow-y-auto px-4 pl-[54px] pr-4 py-2 relative"
-            style={{
-              background: 'repeating-linear-gradient(to bottom, transparent, transparent 27px, rgba(148, 163, 184, 0.32) 27px, rgba(148, 163, 184, 0.32) 28px)',
-            }}
+            className={`flex-1 h-full w-full overflow-y-auto py-2 relative ${
+              theme.showMarginRule ? 'pl-[54px] pr-4' : 'px-5'
+            }`}
+            style={
+              theme.showLines
+                ? {
+                    background: `repeating-linear-gradient(to bottom, transparent, transparent 27px, ${theme.lineColor} 27px, ${theme.lineColor} 28px)`,
+                  }
+                : undefined
+            }
           >
             <textarea
               ref={textareaRef}
@@ -546,8 +575,34 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                 setHistoryIndex(-1);
                 onTextChange(e.target.value);
               }}
-              placeholder="Type note or paste text... Instant real-time LAN sync with your phone"
-              className="w-full h-full min-h-[200px] bg-transparent resize-none border-none outline-none font-['Patrick_Hand',cursive,sans-serif] text-[20px] text-[#1c1917] placeholder:text-[#a8a29e] select-text focus:ring-0 leading-[28px]"
+              onPaste={(e) => {
+                if (!onAttachFiles || !e.clipboardData?.items) return;
+                const pastedImages: File[] = [];
+                for (let i = 0; i < e.clipboardData.items.length; i++) {
+                  const item = e.clipboardData.items[i];
+                  if (item.kind === 'file' && item.type.startsWith('image/')) {
+                    const blob = item.getAsFile();
+                    if (blob) {
+                      const ext = (item.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+                      const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
+                      const fileName =
+                        blob.name && blob.name !== 'image.png'
+                          ? blob.name
+                          : `screenshot-${stamp}.${ext}`;
+                      pastedImages.push(new File([blob], fileName, { type: item.type }));
+                    }
+                  }
+                }
+                if (pastedImages.length > 0) {
+                  e.preventDefault();
+                  onAttachFiles(pastedImages);
+                }
+              }}
+              placeholder="Type note, paste screenshot (Ctrl+V), or drop files..."
+              className={`w-full h-full min-h-[200px] bg-transparent resize-none border-none outline-none select-text focus:ring-0 leading-[28px] ${
+                theme.style === 'notepad' ? 'text-[20px]' : 'text-[15px]'
+              }`}
+              style={{ color: theme.paperText, fontFamily: theme.fontFamily }}
               autoFocus
               spellCheck="false"
             />
@@ -578,6 +633,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             files={sharedFiles}
             transfers={fileTransfers}
             savedFiles={savedFiles}
+            theme={theme}
             onDownload={onDownloadFile}
             onOpenFile={onOpenFile}
             onRemove={onRemoveFile}
@@ -586,12 +642,19 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
         )}
 
         {/* 3. SWIFTUI MINIMALIST BOTTOM TOOLBAR */}
-        <footer className="relative z-20 flex items-center justify-around px-3 py-1.5 bg-[#fbf5cd] border-t border-[#e8dfb0]/80">
+        <footer
+          className="relative z-20 flex items-center justify-around px-3 py-1.5 border-t transition-colors duration-200"
+          style={{
+            backgroundColor: theme.footerBg,
+            borderColor: theme.borderSubtle,
+            color: theme.footerIcon,
+          }}
+        >
           <button
             onClick={handlePrevNote}
             disabled={history.length === 0 || historyIndex >= history.length - 1}
             title="Previous Note"
-            className="w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             <ChevronLeft className="w-4 h-4 stroke-[1.8]" />
           </button>
@@ -599,7 +662,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           <button
             onClick={() => setIsHistoryOpen(!isHistoryOpen)}
             title="History"
-            className="relative w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+            className="relative w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
           >
             <Mail className="w-4 h-4 stroke-[1.8]" />
             {history.length > 0 && (
@@ -611,7 +674,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             onClick={handleRequestClearNote}
             disabled={!note.content.trim()}
             title="Clear Note"
-            className="w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             <Trash2 className="w-4 h-4 stroke-[1.8]" />
           </button>
@@ -620,7 +683,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             onClick={handleNextNote}
             disabled={historyIndex <= 0}
             title="Next Note"
-            className="w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             <ChevronRight className="w-4 h-4 stroke-[1.8]" />
           </button>
@@ -628,7 +691,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           <button
             onClick={handlePaste}
             title="Paste"
-            className="w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
           >
             {pasted ? <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[2.2]" /> : <Clipboard className="w-3.5 h-3.5 stroke-[1.8]" />}
           </button>
@@ -644,7 +707,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                 }
               }}
               title="Attach file (direct P2P)"
-              className="relative w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
+              className="relative w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
             >
               <Paperclip className="w-3.5 h-3.5 stroke-[1.8]" />
               {sharedFiles.length > 0 && (
@@ -657,7 +720,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             onClick={handleCopy}
             disabled={!note.content.trim()}
             title="Copy"
-            className="w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-25 disabled:pointer-events-none transition-all cursor-pointer"
           >
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[2.2]" /> : <Copy className="w-3.5 h-3.5 stroke-[1.8]" />}
           </button>
@@ -673,7 +736,8 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           onClick={() => setIsHistoryOpen(false)}
         >
           <aside
-            className="w-[265px] max-w-[85vw] h-full flex flex-col bg-gradient-to-b from-[#452315] via-[#34180c] to-[#240f06] border-l border-black/40 shadow-2xl p-3.5 text-[#faf3e0] space-y-3 animate-in slide-in-from-right duration-200"
+            className="w-[265px] max-w-[85vw] h-full flex flex-col border-l border-black/40 shadow-2xl p-3.5 space-y-3 animate-in slide-in-from-right duration-200"
+            style={{ background: theme.sidebarBg, color: theme.sidebarText }}
             onClick={(e) => e.stopPropagation()}
           >
             {/* Sidebar Header: Notes / Files Tabs + Pill Actions */}

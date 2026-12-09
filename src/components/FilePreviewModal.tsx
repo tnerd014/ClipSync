@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
+  Copy,
   Download,
   ExternalLink,
   File,
@@ -46,6 +48,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   onRedownload,
 }) => {
   const [zoomed, setZoomed] = useState(false);
+  const [copiedImg, setCopiedImg] = useState(false);
   const [textContent, setTextContent] = useState<string | null>(null);
   const [textLoading, setTextLoading] = useState(false);
   const [mediaError, setMediaError] = useState(false);
@@ -59,6 +62,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   useEffect(() => {
     setZoomed(false);
+    setCopiedImg(false);
     setMediaError(false);
     setTextContent(null);
     setTextLoading(false);
@@ -98,6 +102,40 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   }, [isOpen, onClose]);
 
   if (!isOpen || !file) return null;
+
+  const canCopyImage =
+    kind === 'image' &&
+    Boolean(activeUrl) &&
+    !mediaError &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.clipboard?.write === 'function' &&
+    typeof ClipboardItem !== 'undefined';
+
+  const handleCopyImage = async () => {
+    if (!activeUrl || !canCopyImage) return;
+    try {
+      const res = await fetch(activeUrl);
+      let blob = await res.blob();
+      if (blob.type !== 'image/png') {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0);
+          const pngBlob = await new Promise<Blob | null>((resolve) =>
+            canvas.toBlob((b) => resolve(b), 'image/png')
+          );
+          if (pngBlob) blob = pngBlob;
+        }
+        bitmap.close();
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      setCopiedImg(true);
+      setTimeout(() => setCopiedImg(false), 1800);
+    } catch {}
+  };
 
   const isLocal = Boolean(file.isLocal);
   const locationLabel = savedRecord?.locationLabel || 'Downloads';
@@ -221,51 +259,74 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           )}
         </div>
 
-        {/* Footer Actions */}
-        <div className="p-3 border-t border-white/[0.08] flex flex-wrap items-center justify-end gap-1.5">
-          {!isLocal && onRedownload && (
+        {/* Minimalist Single-Row Footer Actions */}
+        <div className="px-3 py-2.5 border-t border-white/[0.08] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {canCopyImage && (
+              <button
+                type="button"
+                onClick={handleCopyImage}
+                title={copiedImg ? 'Copied to clipboard' : 'Copy image'}
+                aria-label="Copy image"
+                className="w-8 h-8 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-95 text-neutral-300 hover:text-white inline-flex items-center justify-center transition-all cursor-pointer shrink-0"
+              >
+                {copiedImg ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400 stroke-[2.2]" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 stroke-[1.9]" />
+                )}
+              </button>
+            )}
+
+            {!isLocal && onRedownload && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onRedownload(file);
+                }}
+                title="Save copy"
+                aria-label="Save copy"
+                className="w-8 h-8 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-95 text-neutral-300 hover:text-white inline-flex items-center justify-center transition-all cursor-pointer shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 stroke-[1.9]" />
+              </button>
+            )}
+
+            {canRevealNative && savedRecord && onRevealInFolder && (
+              <button
+                type="button"
+                onClick={() => onRevealInFolder(savedRecord)}
+                title="Show in folder"
+                aria-label="Show in folder"
+                className="w-8 h-8 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-95 text-neutral-300 hover:text-white inline-flex items-center justify-center transition-all cursor-pointer shrink-0"
+              >
+                <FolderOpen className="w-3.5 h-3.5 stroke-[1.9]" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {canOpenNative && savedRecord && onOpenOnDevice && (
+              <button
+                type="button"
+                onClick={() => onOpenOnDevice(file, savedRecord)}
+                title="Open in default app"
+                className="h-8 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-[11px] font-semibold text-white inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0"
+              >
+                <ExternalLink className="w-3 h-3 stroke-[2.2]" />
+                <span>Open</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={() => {
-                onClose();
-                onRedownload(file);
-              }}
-              className="mr-auto px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/12 active:scale-[0.98] text-[11px] font-medium text-neutral-300 inline-flex items-center gap-1 transition-all cursor-pointer"
+              onClick={onClose}
+              className="h-8 px-3 rounded-xl bg-white/10 hover:bg-white/20 active:scale-[0.98] text-[11px] font-medium text-neutral-100 transition-all cursor-pointer shrink-0"
             >
-              <Download className="w-3 h-3" />
-              <span>Save copy</span>
+              Close
             </button>
-          )}
-
-          {canRevealNative && savedRecord && onRevealInFolder && (
-            <button
-              type="button"
-              onClick={() => onRevealInFolder(savedRecord)}
-              className="px-2.5 py-1.5 rounded-xl bg-white/[0.08] hover:bg-white/15 active:scale-[0.98] text-[11px] font-medium text-neutral-200 inline-flex items-center gap-1 transition-all cursor-pointer"
-            >
-              <FolderOpen className="w-3 h-3" />
-              <span>Folder</span>
-            </button>
-          )}
-
-          {canOpenNative && savedRecord && onOpenOnDevice && (
-            <button
-              type="button"
-              onClick={() => onOpenOnDevice(file, savedRecord)}
-              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-[11px] font-semibold text-white inline-flex items-center gap-1 transition-all cursor-pointer"
-            >
-              <ExternalLink className="w-3 h-3" />
-              <span>Open in App</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-1.5 rounded-xl bg-white/12 hover:bg-white/20 active:scale-[0.98] text-[11px] font-medium text-neutral-100 transition-all cursor-pointer"
-          >
-            Close
-          </button>
+          </div>
         </div>
       </div>
     </div>

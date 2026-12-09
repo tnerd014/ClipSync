@@ -106,11 +106,33 @@ export const FilesHistoryList: React.FC<FilesHistoryListProps> = ({
         const isOffline = Boolean(!file.isLocal && !isSaved && file.isOffline);
         const previewKind = inferPreviewKind(file.mime, safeName);
         const speedLabel = tx?.speedBps ? formatSpeed(tx.speedBps) : '';
+        const electronApi = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+        const dragRef =
+          electronApi?.startFileDrag && !isActive
+            ? saved?.electronSavedId
+              ? { savedId: saved.electronSavedId }
+              : file.isLocal && file.localSourceKind === 'electron' && file.localSourceId
+                ? { sharedId: file.localSourceId }
+                : null
+            : null;
+        const canDragOut = Boolean(dragRef);
 
         return (
           <div
             key={file.id}
-            className="p-2.5 bg-black/25 hover:bg-black/35 rounded-xl transition-all space-y-1.5"
+            draggable={canDragOut}
+            onDragStart={
+              canDragOut && dragRef
+                ? (e) => {
+                    e.preventDefault();
+                    electronApi.startFileDrag(dragRef);
+                  }
+                : undefined
+            }
+            title={canDragOut ? 'Drag out to drop in another app' : undefined}
+            className={`p-2.5 bg-black/25 hover:bg-black/35 rounded-xl transition-all space-y-1.5 ${
+              canDragOut ? 'cursor-grab active:cursor-grabbing' : ''
+            }`}
           >
             <div className="flex items-start gap-2 min-w-0">
               <div className="w-7 h-7 rounded-lg bg-white/10 flex items-center justify-center shrink-0 text-[#f7d89c] mt-0.5">

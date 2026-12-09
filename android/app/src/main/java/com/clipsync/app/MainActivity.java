@@ -17,6 +17,7 @@ import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
@@ -73,7 +74,6 @@ public class MainActivity extends BridgeActivity {
         DANGEROUS_EXTENSIONS.add("svg");
         DANGEROUS_EXTENSIONS.add("js");
         DANGEROUS_EXTENSIONS.add("mjs");
-        DANGEROUS_EXTENSIONS.add("apk");
         DANGEROUS_EXTENSIONS.add("dex");
         DANGEROUS_EXTENSIONS.add("jar");
         DANGEROUS_EXTENSIONS.add("sh");
@@ -670,15 +670,31 @@ public class MainActivity extends BridgeActivity {
                     out.put("reason", "File was moved or deleted");
                     return out.toString();
                 }
-                String safeMime = resolveSafeMimeType(fileName, hintedMime);
+                boolean isApk = fileName != null && fileName.toLowerCase(Locale.ROOT).endsWith(".apk");
+                String safeMime = isApk
+                    ? "application/vnd.android.package-archive"
+                    : resolveSafeMimeType(fileName, hintedMime);
                 runOnUiThread(() -> {
                     try {
+                        if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+                            Intent permIntent = new Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName())
+                            );
+                            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(permIntent);
+                            return;
+                        }
                         Intent viewIntent = new Intent(Intent.ACTION_VIEW);
                         viewIntent.setDataAndType(uri, safeMime);
                         viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        Intent chooser = Intent.createChooser(viewIntent, "Open with");
-                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                        startActivity(chooser);
+                        if (isApk) {
+                            startActivity(viewIntent);
+                        } else {
+                            Intent chooser = Intent.createChooser(viewIntent, "Open with");
+                            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(chooser);
+                        }
                     } catch (ActivityNotFoundException e) {
                         try {
                             Intent fallback = new Intent(Intent.ACTION_VIEW);

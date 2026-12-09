@@ -33,3 +33,13 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(150, 150, 150, 0.45);
 }
+
+/* Full-bleed native-style QR scanner camera viewport */
+.nj-qr-viewport video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
+}
+.nj-qr-viewport #qr-shaded-region {
+  display: none !important;
+}

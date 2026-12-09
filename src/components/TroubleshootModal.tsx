@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
+  ArrowLeft,
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
@@ -8,9 +9,16 @@ import {
   EyeOff,
   ArrowDownToLine,
   FolderOpen,
+  Palette,
   RotateCcw,
   Wifi,
 } from 'lucide-react';
+import {
+  THEME_COLORS,
+  THEME_STYLES,
+  ThemeColorId,
+  ThemeStyleId,
+} from '../utils/themes';
 import { SaveLocationInfo } from '../types';
 import {
   getEffectiveSaveLocation,
@@ -41,6 +49,9 @@ interface TroubleshootModalProps {
   appVersion?: string;
   skippedVersion?: string;
   onCheckForUpdates?: (repoOverride?: string) => Promise<UpdateCheckResult>;
+  themeStyle?: ThemeStyleId;
+  themeColor?: ThemeColorId;
+  onChangeTheme?: (style: ThemeStyleId, color: ThemeColorId) => void;
 }
 
 function sanitizeRoom(raw: string): string {
@@ -117,6 +128,9 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   appVersion = '1.0.0',
   skippedVersion = '',
   onCheckForUpdates,
+  themeStyle = 'notepad',
+  themeColor = 'default',
+  onChangeTheme,
 }) => {
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [editIp, setEditIp] = useState(lanIp);
@@ -143,6 +157,9 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   const [scanningLan, setScanningLan] = useState(false);
   const [discoveredPcs, setDiscoveredPcs] = useState<Array<{ ip: string; port: number; name: string }>>([]);
   const [lanScanDone, setLanScanDone] = useState(false);
+  const isElectronApp =
+    typeof window !== 'undefined' && Boolean((window as any).electronAPI?.isElectron);
+  const [showDesktopConn, setShowDesktopConn] = useState(!isElectronApp);
   const hasNativeLanDiscovery =
     typeof window !== 'undefined' && typeof (window as any).NoteJotterLan?.discoverHosts === 'function';
 
@@ -179,6 +196,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       setScanningLan(false);
       setDiscoveredPcs([]);
       setLanScanDone(false);
+      setShowDesktopConn(!isElectronApp);
       if (!IS_PLAY_STORE_BUILD) {
         const existingRepo = getConfiguredGitHubRepo();
         setRepoInput(existingRepo);
@@ -191,6 +209,10 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
 
   const isUrlMode = /^(https?|wss?):\/\//i.test(editIp.trim());
   const showRoomField = isUrlMode || Boolean(editRoom.trim());
+  const isFullPageMobile =
+    typeof window !== 'undefined' &&
+    !(window as any).electronAPI?.isElectron &&
+    (Boolean((window as any).Capacitor) || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
 
   const handleAddressChange = (val: string) => {
     const parsed = tryParseInviteLink(val);
@@ -254,8 +276,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     }
   };
 
-  const handleSaveSettings = (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveSettingsNow = () => {
     if (onUpdateTarget) {
       const parsed = tryParseInviteLink(editIp);
       const cleanIp = parsed ? parsed.host : editIp.trim();
@@ -267,6 +288,11 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       onUpdateTarget(cleanIp, cleanPort, cleanPin, cleanKey, cleanRoom);
       onClose();
     }
+  };
+
+  const handleSaveSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    saveSettingsNow();
   };
 
   const handleManualUpdateCheck = async () => {
@@ -312,21 +338,88 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in"
-      onClick={onClose}
+      className={
+        isFullPageMobile
+          ? 'fixed inset-0 z-50 bg-[#121214] text-neutral-100 flex flex-col select-none animate-in fade-in duration-150'
+          : 'fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in'
+      }
+      onClick={isFullPageMobile ? undefined : onClose}
     >
+      {isFullPageMobile && (
+        <header className="shrink-0 px-4 py-3 border-b border-white/[0.08] bg-[#18181b]/95 backdrop-blur-xl flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Back"
+            className="w-9 h-9 rounded-full bg-white/[0.07] hover:bg-white/15 active:scale-95 flex items-center justify-center text-neutral-100 transition-all cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div className="flex items-center gap-1.5">
+            <span className="text-sm font-semibold text-white tracking-tight">Settings</span>
+            {e2eeEnabled && <Lock className="w-3.5 h-3.5 text-emerald-400" />}
+          </div>
+          <button
+            type="button"
+            onClick={saveSettingsNow}
+            className="px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-xs font-semibold text-white transition-all cursor-pointer"
+          >
+            Save
+          </button>
+        </header>
+      )}
+
       <div
-        className="w-full max-w-[260px] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none"
+        className={
+          isFullPageMobile
+            ? 'flex-1 overflow-y-auto px-4 py-4'
+            : 'w-full max-w-[min(340px,calc(100vw-24px))] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-4 text-neutral-100 space-y-3 select-none'
+        }
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-center gap-1.5">
-          <span className="text-xs font-semibold text-neutral-200 tracking-tight">
-            Settings
-          </span>
-          {e2eeEnabled && <Lock className="w-3 h-3 text-emerald-400" />}
-        </div>
+        <div className={isFullPageMobile ? 'w-full max-w-md mx-auto space-y-4 pb-8' : 'space-y-3'}>
+          {!isFullPageMobile && (
+            <div className="flex items-center justify-between">
+              <span className="w-10" aria-hidden="true" />
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-neutral-200 tracking-tight">
+                  Settings
+                </span>
+                {e2eeEnabled && <Lock className="w-3 h-3 text-emerald-400" />}
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="text-[11px] font-medium text-neutral-400 hover:text-white transition-colors cursor-pointer w-10 text-right"
+              >
+                Done
+              </button>
+            </div>
+          )}
 
-        <form onSubmit={handleSaveSettings} className="space-y-2">
+          {isElectronApp && !showDesktopConn ? (
+            <button
+              type="button"
+              onClick={() => setShowDesktopConn(true)}
+              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] text-[11px] font-medium text-neutral-300 flex items-center justify-between transition-all cursor-pointer"
+            >
+              <span>Advanced / Remote Connection</span>
+              <span className="font-mono text-[10px] text-neutral-400">{editIp || 'LAN'}</span>
+            </button>
+          ) : (
+          <form
+            onSubmit={handleSaveSettings}
+            className={
+              isFullPageMobile
+                ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3'
+                : 'space-y-2'
+            }
+          >
+            {isFullPageMobile && (
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                Connection
+              </p>
+            )}
           <div className="grid grid-cols-3 gap-1.5">
             <input
               type="text"
@@ -479,25 +572,108 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2 pt-0.5">
-            <button
-              type="button"
-              onClick={onClose}
-              className="py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer"
-            >
-              Close
-            </button>
-            <button
-              type="submit"
-              className="py-1.5 rounded-xl bg-white/15 hover:bg-white/25 active:scale-[0.98] text-xs font-medium text-white transition-all cursor-pointer"
-            >
-              Save
-            </button>
-          </div>
+          {!isFullPageMobile && (
+            <div className="grid grid-cols-2 gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => (isElectronApp ? setShowDesktopConn(false) : onClose())}
+                className="py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer"
+              >
+                {isElectronApp ? 'Hide' : 'Close'}
+              </button>
+              <button
+                type="submit"
+                className="py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-xs font-semibold text-white transition-all cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          )}
         </form>
+          )}
+
+        {/* Minimalist Appearance (Theme Style + Color Tint) */}
+        {onChangeTheme && (
+          <div
+            className={
+              isFullPageMobile
+                ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3'
+                : 'pt-2 border-t border-white/[0.08] space-y-2'
+            }
+          >
+            <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
+              <span className="inline-flex items-center gap-1 font-medium">
+                <Palette className="w-3 h-3 text-emerald-400" />
+                <span>Appearance</span>
+              </span>
+              <span className="text-[10px] text-neutral-500">
+                {THEME_STYLES.find((s) => s.id === themeStyle)?.label}
+              </span>
+            </div>
+
+            {/* 5 Mainstream Notepad Styles */}
+            <div className="grid grid-cols-5 gap-1.5">
+              {THEME_STYLES.map((st) => {
+                const active = st.id === themeStyle;
+                return (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => onChangeTheme(st.id, themeColor)}
+                    title={st.label}
+                    className={`flex flex-col items-center gap-1 p-1 rounded-xl border transition-all cursor-pointer active:scale-95 ${
+                      active
+                        ? 'border-emerald-400 bg-white/10'
+                        : 'border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <span
+                      className="w-full h-6 rounded-lg overflow-hidden border border-black/20 flex flex-col"
+                      style={{ backgroundColor: st.previewBg }}
+                    >
+                      <span
+                        className="w-full h-2 block"
+                        style={{ backgroundColor: st.previewHeader }}
+                      />
+                    </span>
+                    <span className="text-[9px] font-medium text-neutral-300 truncate w-full text-center leading-tight">
+                      {st.label.split(' ')[0]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 6 Minimalist Color Tints for the Active Theme */}
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              {THEME_COLORS.map((col) => {
+                const active = col.id === themeColor;
+                return (
+                  <button
+                    key={col.id}
+                    type="button"
+                    onClick={() => onChangeTheme(themeStyle, col.id)}
+                    title={col.label}
+                    aria-label={`Color ${col.label}`}
+                    className={`flex-1 h-6 rounded-full flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                      active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#1c1c1e]' : 'opacity-80 hover:opacity-100'
+                    }`}
+                    style={{ backgroundColor: col.swatch }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Download Save Location (Default: Downloads on mobile & desktop) */}
-        <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+        <div
+          className={
+            isFullPageMobile
+              ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-2.5'
+              : 'pt-2 border-t border-white/[0.08] space-y-1.5'
+          }
+        >
           <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
             <span className="inline-flex items-center gap-1">
               <FolderOpen className="w-2.5 h-2.5 text-emerald-400" />
@@ -605,7 +781,13 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
 
         {/* Manual Update Checker (Windows PC & direct GitHub APK only — stripped on Play Store AAB) */}
         {!IS_PLAY_STORE_BUILD && onCheckForUpdates && (
-          <div className="pt-2 border-t border-white/[0.08] space-y-1.5">
+          <div
+            className={
+              isFullPageMobile
+                ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-2.5'
+                : 'pt-2 border-t border-white/[0.08] space-y-1.5'
+            }
+          >
             <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
               <span>Version v{appVersion}</span>
               {skippedVersion ? (
@@ -679,6 +861,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
               Privacy Policy
             </button>
           )}
+        </div>
         </div>
       </div>
     </div>

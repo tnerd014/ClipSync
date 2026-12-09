@@ -1,6 +1,6 @@
 // Electron Main Process for Windows Sticky Notes (Serverless LAN Sync)
 // Zero cloud servers, zero cloud databases
-const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, dialog, nativeImage } = require('electron');
 const path = require('path');
 const os = require('os');
 const http = require('http');
@@ -384,7 +384,7 @@ function kickDeviceById(targetDeviceId) {
     const remoteClients = getSessionClients('DEFAULT');
     broadcastToSession('DEFAULT', {
       type: 'presence',
-      clients: remoteClients,
+      clients: getAllSessionClients('DEFAULT'),
       event: 'kicked',
     });
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -453,6 +453,31 @@ function getSessionClients(sessionId) {
         isTyping: meta.isTyping,
       });
     }
+  }
+  return result;
+}
+
+function getAllSessionClients(sessionId) {
+  const result = [];
+  const seen = new Set();
+  let hasHost = false;
+  for (const [, meta] of clients.entries()) {
+    if (seen.has(meta.deviceId)) continue;
+    seen.add(meta.deviceId);
+    if (meta.isHost) hasHost = true;
+    result.push({
+      deviceId: meta.deviceId,
+      deviceName: meta.deviceName,
+      deviceType: meta.deviceType,
+      isTyping: meta.isTyping,
+    });
+  }
+  if (!hasHost) {
+    result.push({
+      deviceId: 'electron-host',
+      deviceName: (os.hostname() || 'Windows PC').slice(0, 48),
+      deviceType: 'desktop',
+    });
   }
   return result;
 }
@@ -820,6 +845,7 @@ function startEmbeddedLanServer() {
           }
 
           // Send full current note, PIN & merged history back to newly authenticated device
+          const allRoomClients = getAllSessionClients(currentSessionId);
           ws.send(JSON.stringify({
             type: 'sync',
             sessionId: currentSessionId,
@@ -827,14 +853,14 @@ function startEmbeddedLanServer() {
             note: session.note,
             history: session.history,
             files: session.files || [],
-            clients: getSessionClients(currentSessionId),
+            clients: allRoomClients,
           }));
 
           // Notify everyone in session
           const remoteClients = getSessionClients(currentSessionId);
           broadcastToSession(currentSessionId, {
             type: 'presence',
-            clients: remoteClients,
+            clients: allRoomClients,
             event: isDesktopLocal ? 'host' : 'joined',
             deviceName: msg.deviceName,
           });
@@ -1099,7 +1125,7 @@ function startEmbeddedLanServer() {
       const remoteClients = getSessionClients(currentSessionId);
       broadcastToSession(currentSessionId, {
         type: 'presence',
-        clients: remoteClients,
+        clients: getAllSessionClients(currentSessionId),
         event: 'left',
       });
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1322,6 +1348,19 @@ function createWindow(options = {}) {
 
     ipcMain.handle('window:toggle-widget-mode', (e, isWidgetFlag) => {
       return handleToggleWidget(isWidgetFlag);
+    });
+
+    ipcMain.on('window:set-theme-overlay', (e, opts) => {
+      if (!mainWindow || mainWindow.isDestroyed() || isWidgetMode) return;
+      try {
+        if (opts && typeof opts.color === 'string' && typeof opts.symbolColor === 'string') {
+          mainWindow.setTitleBarOverlay({
+            color: opts.color,
+            symbolColor: opts.symbolColor,
+            height: 38,
+          });
+        }
+      } catch {}
     });
 
     // Windows 11 Snap Layouts integration
@@ -1699,6 +1738,53 @@ function createWindow(options = {}) {
       const deleted = sharedFileRegistry.delete(sharedId);
       if (deleted) persistSharedFileRegistry();
       return deleted;
+    });
+
+    // Native OS drag-out: drag any saved or locally shared file directly out of NoteJotter into other apps
+    const defaultDragIconPath = fs.existsSync(path.join(__dirname, 'icon.png'))
+      ? path.join(__dirname, 'icon.png')
+      : path.join(__dirname, 'icon.ico');
+    let cachedDragIcon = null;
+    try {
+      if (fs.existsSync(defaultDragIconPath)) {
+        cachedDragIcon = nativeImage.createFromPath(defaultDragIconPath).resize({ width: 32, height: 32 });
+      }
+    } catch {}
+
+    ipcMain.on('files:start-drag', (event, ref) => {
+      try {
+        if (!ref || typeof ref !== 'object') return;
+        let targetPath = '';
+        if (typeof ref.savedId === 'string' && savedFileRegistry.has(ref.savedId)) {
+          targetPath = savedFileRegistry.get(ref.savedId).path;
+        } else if (typeof ref.sharedId === 'string' && sharedFileRegistry.has(ref.sharedId)) {
+          targetPath = sharedFileRegistry.get(ref.sharedId).path;
+        }
+        if (!targetPath || !fs.existsSync(targetPath)) return;
+
+        let dragIcon = cachedDragIcon;
+        const ext = path.extname(targetPath).toLowerCase();
+        if (['.png', '.jpg', '.jpeg', '.webp', '.bmp'].includes(ext)) {
+          try {
+            const stat = fs.statSync(targetPath);
+            if (stat.isFile() && stat.size > 0 && stat.size <= 15 * 1024 * 1024) {
+              const thumb = nativeImage.createFromPath(targetPath);
+              if (!thumb.isEmpty()) {
+                dragIcon = thumb.resize({ width: 48 });
+              }
+            }
+          } catch {}
+        }
+        if (!dragIcon || dragIcon.isEmpty()) {
+          dragIcon = nativeImage.createEmpty();
+        }
+        event.sender.startDrag({
+          file: targetPath,
+          icon: dragIcon,
+        });
+      } catch (err) {
+        console.warn('[NoteJotter] Native file drag failed:', err.message);
+      }
     });
 
     // Broadcast to all connected Android devices

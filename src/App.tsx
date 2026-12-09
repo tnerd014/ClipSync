@@ -51,6 +51,14 @@ import { PinModal } from './components/PinModal';
 import { TroubleshootModal } from './components/TroubleshootModal';
 import { FilePreviewModal } from './components/FilePreviewModal';
 import {
+  ThemeColorId,
+  ThemeStyleId,
+  loadSavedThemeColor,
+  loadSavedThemeStyle,
+  resolveTheme,
+  saveThemeSelection,
+} from './utils/themes';
+import {
   IS_PLAY_STORE_BUILD,
   UpdateCheckResult,
   UpdateReleaseInfo,
@@ -532,6 +540,25 @@ export default function App() {
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
   const [pinErrorMessage, setPinErrorMessage] = useState<string | null>(null);
   const [isTroubleshootOpen, setIsTroubleshootOpen] = useState(false);
+  const [themeStyle, setThemeStyle] = useState<ThemeStyleId>(() => loadSavedThemeStyle());
+  const [themeColor, setThemeColor] = useState<ThemeColorId>(() => loadSavedThemeColor());
+  const activeTheme = resolveTheme(themeStyle, themeColor);
+
+  const handleChangeTheme = useCallback((nextStyle: ThemeStyleId, nextColor: ThemeColorId) => {
+    setThemeStyle(nextStyle);
+    setThemeColor(nextColor);
+    saveThemeSelection(nextStyle, nextColor);
+  }, []);
+
+  useEffect(() => {
+    const electronAPI = (window as any).electronAPI;
+    if (electronAPI?.isElectron && typeof electronAPI.setThemeOverlay === 'function') {
+      electronAPI.setThemeOverlay({
+        color: activeTheme.overlayBg,
+        symbolColor: activeTheme.overlaySymbol,
+      });
+    }
+  }, [activeTheme.overlayBg, activeTheme.overlaySymbol]);
 
   const [soundEnabled] = useState<boolean>(() => {
     return localStorage.getItem('clipsync_sound') !== 'false';
@@ -2847,6 +2874,7 @@ export default function App() {
           onOpenFile={handleOpenFile}
           onRemoveFile={handleRemoveFile}
           onCancelTransfer={handleCancelTransfer}
+          theme={activeTheme}
         />
       ) : (
         /* Android App (Mobile Notepad / Legal Pad) */
@@ -2879,6 +2907,7 @@ export default function App() {
           onOpenFile={handleOpenFile}
           onRemoveFile={handleRemoveFile}
           onCancelTransfer={handleCancelTransfer}
+          theme={activeTheme}
         />
       )}
 
@@ -3001,6 +3030,9 @@ export default function App() {
         appVersion={appVersion}
         skippedVersion={skippedVersion}
         onCheckForUpdates={IS_PLAY_STORE_BUILD ? undefined : handleCheckForUpdates}
+        themeStyle={themeStyle}
+        themeColor={themeColor}
+        onChangeTheme={handleChangeTheme}
       />
 
       {/* Android: Permissions Checklist Modal */}

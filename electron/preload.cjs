@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setAlwaysOnTop: (flag) => ipcRenderer.send('window:set-always-on-top', flag),
   toggleAlwaysOnTop: (flag) => ipcRenderer.invoke('window:toggle-always-on-top', flag),
   toggleWidgetMode: (isWidget) => ipcRenderer.invoke('window:toggle-widget-mode', isWidget),
+  setThemeOverlay: (opts) => ipcRenderer.send('window:set-theme-overlay', opts),
   snapWindow: (layout) => ipcRenderer.send('window:snap', layout),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
@@ -61,5 +62,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('files:read-shared-chunk', sharedId, offset, length),
   openSharedFile: (sharedId) => ipcRenderer.invoke('files:open-shared', sharedId),
   removeSharedFile: (sharedId) => ipcRenderer.invoke('files:remove-shared', sharedId),
+  startFileDrag: (ref) => ipcRenderer.send('files:start-drag', ref),
 });
 
