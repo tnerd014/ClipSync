@@ -238,10 +238,16 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
         if (!isMounted) return;
         setCameraState('scanning');
 
-        // Detect optional camera flashlight support
+        // Detect camera flashlight (torch) support via both html5-qrcode and direct MediaStreamTrack
         try {
           const caps = (scanner as any).getRunningTrackCameraCapabilities?.();
-          if (caps?.torchFeature?.()?.isSupported?.()) {
+          const hasHtml5Torch = Boolean(caps?.torchFeature?.()?.isSupported?.());
+          const videoEl = document.querySelector(`#${containerId} video`) as HTMLVideoElement | null;
+          const stream = videoEl?.srcObject as MediaStream | null;
+          const track = stream?.getVideoTracks?.()[0];
+          const trackCaps = (track as any)?.getCapabilities?.();
+          const hasTrackTorch = Boolean(trackCaps && 'torch' in trackCaps && trackCaps.torch);
+          if (hasHtml5Torch || hasTrackTorch) {
             setTorchSupported(true);
           }
         } catch {}
@@ -285,17 +291,47 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleToggleTorch = async () => {
+  const applyTorchState = async (enable: boolean): Promise<boolean> => {
     const scanner = scannerRef.current as any;
-    if (!scanner) return;
+
+    // 1. Direct MediaStreamTrack.applyConstraints (most reliable on Android Chromium WebView)
     try {
-      const next = !torchOn;
-      const torch = scanner.getRunningTrackCameraCapabilities?.()?.torchFeature?.();
-      if (torch?.apply) {
-        await torch.apply(next);
-        setTorchOn(next);
+      const videoEl = document.querySelector(`#${containerId} video`) as HTMLVideoElement | null;
+      const stream = videoEl?.srcObject as MediaStream | null;
+      const track = stream?.getVideoTracks?.()[0];
+      if (track && typeof track.applyConstraints === 'function') {
+        await track.applyConstraints({ advanced: [{ torch: enable } as any] });
+        return true;
       }
     } catch {}
+
+    // 2. html5-qrcode applyVideoConstraints fallback
+    try {
+      if (scanner && typeof scanner.applyVideoConstraints === 'function') {
+        await scanner.applyVideoConstraints({ advanced: [{ torch: enable }] });
+        return true;
+      }
+    } catch {}
+
+    // 3. html5-qrcode torchFeature fallback
+    try {
+      const torch = scanner?.getRunningTrackCameraCapabilities?.()?.torchFeature?.();
+      if (torch?.apply) {
+        await torch.apply(enable);
+        return true;
+      }
+    } catch {}
+
+    return false;
+  };
+
+  const handleToggleTorch = async () => {
+    const next = !torchOn;
+    const ok = await applyTorchState(next);
+    if (ok) {
+      triggerHaptic();
+      setTorchOn(next);
+    }
   };
 
   const handleManualSubmit = (e: React.FormEvent) => {
@@ -440,7 +476,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                   {invalidQrNotice || 'Align the PC QR code within the frame to scan'}
                 </p>
 
-                {torchSupported && (
+                {(torchSupported || cameraState === 'scanning') && (
                   <button
                     type="button"
                     onClick={handleToggleTorch}

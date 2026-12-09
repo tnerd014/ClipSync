@@ -2,7 +2,7 @@
 // 5 mainstream notepad styles × 6 curated color tints = 30 cohesive looks
 
 export type ThemeStyleId = 'notepad' | 'clean' | 'dark' | 'sepia' | 'slate';
-export type ThemeColorId = 'default' | 'amber' | 'sage' | 'sky' | 'rose' | 'lavender';
+export type ThemeColorId = 'default' | 'amber' | 'sage' | 'sky' | 'rose' | 'lavender' | `#${string}`;
 
 export interface ThemeStyleOption {
   id: ThemeStyleId;
@@ -28,6 +28,7 @@ export interface ResolvedTheme {
   headerBg: string;
   headerText: string;
   headerMuted: string;
+  headerPillBg: string;
   headerBorder: string;
   overlayBg: string;
   overlaySymbol: string;
@@ -81,13 +82,70 @@ export function loadSavedThemeStyle(): ThemeStyleId {
   return 'notepad';
 }
 
+export function isHexColor(v: string): v is `#${string}` {
+  return /^#[0-9a-fA-F]{6}$/.test(v);
+}
+
 export function loadSavedThemeColor(): ThemeColorId {
   if (typeof window === 'undefined') return 'default';
   try {
     const v = localStorage.getItem(STORAGE_COLOR_KEY) as ThemeColorId | null;
-    if (v && THEME_COLORS.some((c) => c.id === v)) return v;
+    if (v && (THEME_COLORS.some((c) => c.id === v) || isHexColor(v))) return v;
   } catch {}
   return 'default';
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const n = parseInt(clean, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const clamp = (x: number) => Math.max(0, Math.min(255, Math.round(x)));
+  return (
+    '#' +
+    [clamp(r), clamp(g), clamp(b)]
+      .map((x) => x.toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function mixHex(hexA: string, hexB: string, weightB: number): string {
+  const [r1, g1, b1] = hexToRgb(hexA);
+  const [r2, g2, b2] = hexToRgb(hexB);
+  const w = Math.max(0, Math.min(1, weightB));
+  return rgbToHex(r1 + (r2 - r1) * w, g1 + (g2 - g1) * w, b1 + (b2 - b1) * w);
+}
+
+function buildDynamicLightTint(hex: string) {
+  const deep = mixHex(hex, '#000000', 0.58);
+  const deeper = mixHex(hex, '#000000', 0.72);
+  return {
+    paper: mixHex('#ffffff', hex, 0.08),
+    header: mixHex('#ffffff', hex, 0.16),
+    footer: mixHex('#ffffff', hex, 0.14),
+    strip: mixHex('#ffffff', hex, 0.13),
+    card: mixHex('#ffffff', hex, 0.05),
+    border: mixHex('#ffffff', hex, 0.26),
+    accent: mixHex(hex, '#000000', 0.18),
+    sidebar: `linear-gradient(to bottom, ${deep}, ${deeper})`,
+    leatherHeader: `linear-gradient(to bottom, ${mixHex(hex, '#000000', 0.48)}, ${deep})`,
+    leatherSolid: deep,
+  };
+}
+
+function buildDynamicDarkTint(hex: string) {
+  return {
+    paper: mixHex('#121215', hex, 0.10),
+    header: mixHex('#18181c', hex, 0.16),
+    footer: mixHex('#16161a', hex, 0.14),
+    strip: mixHex('#16161a', hex, 0.13),
+    card: mixHex('#1f1f24', hex, 0.18),
+    border: mixHex('#2a2a30', hex, 0.28),
+    accent: mixHex(hex, '#ffffff', 0.35),
+    sidebar: `linear-gradient(to bottom, ${mixHex('#1a1a1f', hex, 0.18)}, ${mixHex('#101013', hex, 0.10)})`,
+  };
 }
 
 export function saveThemeSelection(style: ThemeStyleId, color: ThemeColorId): void {
@@ -257,8 +315,13 @@ const DARK_TINTS: Record<
 };
 
 export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): ResolvedTheme {
+  const isCustomHex = isHexColor(color);
+  const presetKey = (isCustomHex ? 'default' : color) as 'default' | 'amber' | 'sage' | 'sky' | 'rose' | 'lavender';
+
   if (style === 'notepad') {
-    const tint = LIGHT_TINTS[color];
+    const tint = isCustomHex
+      ? buildDynamicLightTint(color)
+      : { ...LIGHT_TINTS[presetKey], leatherSolid: presetKey === 'default' ? '#34180d' : LIGHT_TINTS[presetKey].accent };
     const isClassic = color === 'default';
     return {
       style,
@@ -270,8 +333,9 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
       headerBg: tint.leatherHeader,
       headerText: '#faf3e0',
       headerMuted: 'rgba(250, 243, 224, 0.72)',
+      headerPillBg: 'rgba(0, 0, 0, 0.25)',
       headerBorder: 'rgba(0, 0, 0, 0.35)',
-      overlayBg: isClassic ? '#34180d' : tint.accent,
+      overlayBg: tint.leatherSolid,
       overlaySymbol: '#faf3e0',
       paperBg: isClassic ? '#fbf5cd' : tint.paper,
       paperText: '#1c1917',
@@ -296,7 +360,7 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
   }
 
   if (style === 'clean') {
-    const tint = LIGHT_TINTS[color];
+    const tint = isCustomHex ? buildDynamicLightTint(color) : LIGHT_TINTS[presetKey];
     return {
       style,
       color,
@@ -306,7 +370,8 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
       fontFamily: "'Plus Jakarta Sans', system-ui, -apple-system, sans-serif",
       headerBg: tint.header,
       headerText: '#18181b',
-      headerMuted: '#71717a',
+      headerMuted: '#52525b',
+      headerPillBg: 'rgba(0, 0, 0, 0.06)',
       headerBorder: tint.border,
       overlayBg: tint.header,
       overlaySymbol: '#18181b',
@@ -333,7 +398,7 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
   }
 
   if (style === 'sepia') {
-    const tint = LIGHT_TINTS[color];
+    const tint = isCustomHex ? buildDynamicLightTint(color) : LIGHT_TINTS[presetKey];
     const isClassic = color === 'default';
     return {
       style,
@@ -344,7 +409,8 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
       fontFamily: "'Plus Jakarta Sans', Georgia, serif",
       headerBg: isClassic ? '#e9dec3' : tint.header,
       headerText: '#3b2f22',
-      headerMuted: '#78654e',
+      headerMuted: '#6b5944',
+      headerPillBg: 'rgba(59, 47, 34, 0.09)',
       headerBorder: isClassic ? '#d9cbb0' : tint.border,
       overlayBg: isClassic ? '#e9dec3' : tint.header,
       overlaySymbol: '#3b2f22',
@@ -371,8 +437,9 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
   }
 
   // Dark ('dark' | 'slate')
-  const effectiveColor: ThemeColorId = style === 'slate' && color === 'default' ? 'sky' : color;
-  const tint = DARK_TINTS[effectiveColor];
+  const effectiveKey: 'default' | 'amber' | 'sage' | 'sky' | 'rose' | 'lavender' =
+    style === 'slate' && presetKey === 'default' ? 'sky' : presetKey;
+  const tint = isCustomHex ? buildDynamicDarkTint(color) : DARK_TINTS[effectiveKey];
   return {
     style,
     color,
@@ -383,6 +450,7 @@ export function resolveTheme(style: ThemeStyleId, color: ThemeColorId): Resolved
     headerBg: tint.header,
     headerText: '#f4f4f5',
     headerMuted: '#a1a1aa',
+    headerPillBg: 'rgba(255, 255, 255, 0.09)',
     headerBorder: tint.border,
     overlayBg: tint.header,
     overlaySymbol: '#f4f4f5',

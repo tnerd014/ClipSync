@@ -49,4 +49,5 @@
     <!-- Optional hardware features (allows installation on tablets & devices without cameras) -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.flash" android:required="false" />
 </manifest>

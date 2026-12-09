@@ -21,6 +21,8 @@ import {
   Upload,
   Globe,
   Settings,
+  FileText,
+  FolderOpen,
 } from 'lucide-react';
 import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
@@ -323,8 +325,8 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
       >
         {/* Left Section: SwiftUI Minimalist Segmented Pill */}
         <div
-          className="flex items-center gap-0.5 p-0.5 bg-black/25 backdrop-blur-md rounded-full z-10 shrink-0"
-          style={{ WebkitAppRegion: 'no-drag' } as any}
+          className="flex items-center gap-0.5 p-0.5 backdrop-blur-md rounded-full z-10 shrink-0"
+          style={{ WebkitAppRegion: 'no-drag', backgroundColor: theme.headerPillBg } as any}
         >
           <button
             onClick={onOpenLanModal}
@@ -357,7 +359,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             <button
               onClick={onOpenLanModal}
               title={`PIN: ${pin}`}
-              className="hidden sm:flex items-center gap-1 px-2 py-0.5 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/85 text-[11px] font-mono font-medium cursor-pointer transition-all"
+              className="hidden sm:flex items-center gap-1 px-2 py-0.5 hover:bg-black/10 active:scale-95 rounded-full text-current opacity-85 hover:opacity-100 text-[11px] font-mono font-medium cursor-pointer transition-all"
             >
               <span>{pin}</span>
             </button>
@@ -381,14 +383,17 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           className="flex items-center gap-1 z-10 shrink-0"
           style={{ WebkitAppRegion: 'no-drag' } as any}
         >
-          <div className="flex items-center gap-0.5 p-0.5 bg-black/25 backdrop-blur-md rounded-full">
+          <div
+            className="flex items-center gap-0.5 p-0.5 backdrop-blur-md rounded-full"
+            style={{ backgroundColor: theme.headerPillBg }}
+          >
             <button
               onClick={() => {
                 setHistoryIndex(-1);
                 onNewNote();
               }}
               title="New Note"
-              className="w-6 h-6 flex items-center justify-center hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/90 hover:text-white transition-all cursor-pointer"
+              className="w-6 h-6 flex items-center justify-center hover:bg-black/10 active:scale-95 rounded-full text-current opacity-85 hover:opacity-100 transition-all cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 stroke-[2]" />
             </button>
@@ -396,22 +401,22 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             <button
               onClick={handleTogglePin}
               title={isPinned ? 'Unpin' : 'Pin on Top'}
-              className={`w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 ${
+              className={`w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 text-current ${
                 isPinned
-                  ? 'bg-white/20 text-white'
-                  : 'text-[#faf3e0]/75 hover:text-white hover:bg-white/10'
+                  ? 'bg-black/15 opacity-100'
+                  : 'opacity-75 hover:opacity-100 hover:bg-black/10'
               }`}
             >
-              <Pin className={`w-3 h-3 stroke-[1.8] transition-transform ${isPinned ? 'rotate-45 fill-white' : ''}`} />
+              <Pin className={`w-3 h-3 stroke-[1.8] transition-transform ${isPinned ? 'rotate-45 fill-current' : ''}`} />
             </button>
 
             <button
               onClick={handleToggleWidget}
               title={isWidgetMode ? 'Standard Size' : 'Mini Widget'}
-              className={`w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 ${
+              className={`w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 text-current ${
                 isWidgetMode
-                  ? 'bg-white/20 text-white'
-                  : 'text-[#faf3e0]/75 hover:text-white hover:bg-white/10'
+                  ? 'bg-black/15 opacity-100'
+                  : 'opacity-75 hover:opacity-100 hover:bg-black/10'
               }`}
             >
               <LayoutTemplate className="w-3 h-3 stroke-[1.8]" />
@@ -421,7 +426,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
               <button
                 onClick={onOpenTroubleshoot}
                 title="Settings & Downloads"
-                className="w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 text-[#faf3e0]/75 hover:text-white hover:bg-white/10"
+                className="w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 text-current opacity-75 hover:opacity-100 hover:bg-black/10"
               >
                 <Settings className="w-3 h-3 stroke-[1.8]" />
               </button>
@@ -433,21 +438,21 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
               <button
                 onClick={handleMinimize}
                 title="Minimize"
-                className="w-6 h-6 flex items-center justify-center hover:bg-white/10 rounded-full text-[#faf3e0]/75 hover:text-white transition-colors cursor-pointer"
+                className="w-6 h-6 flex items-center justify-center hover:bg-black/10 rounded-full text-current opacity-75 hover:opacity-100 transition-colors cursor-pointer"
               >
                 <Minus className="w-3 h-3 stroke-[1.8]" />
               </button>
               <button
                 onClick={handleMaximize}
                 title="Maximize"
-                className="w-6 h-6 flex items-center justify-center hover:bg-white/10 rounded-full text-[#faf3e0]/75 hover:text-white transition-colors cursor-pointer"
+                className="w-6 h-6 flex items-center justify-center hover:bg-black/10 rounded-full text-current opacity-75 hover:opacity-100 transition-colors cursor-pointer"
               >
                 <Square className="w-2.5 h-2.5 stroke-[1.8]" />
               </button>
               <button
                 onClick={handleClose}
                 title="Close"
-                className="w-6 h-6 flex items-center justify-center hover:bg-red-500/80 rounded-full text-[#faf3e0]/75 hover:text-white transition-colors cursor-pointer"
+                className="w-6 h-6 flex items-center justify-center hover:bg-red-500/80 rounded-full text-current opacity-75 hover:text-white hover:opacity-100 transition-colors cursor-pointer"
               >
                 <X className="w-3 h-3 stroke-[1.8]" />
               </button>
@@ -742,28 +747,42 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           >
             {/* Sidebar Header: Notes / Files Tabs + Pill Actions */}
             <div className="flex items-center justify-between gap-1.5 pt-0.5">
-              <div className="flex items-center bg-black/30 rounded-full p-0.5">
+              <div className="flex items-center bg-black/30 rounded-full p-0.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setHistoryTab('notes')}
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                  title={`Notes (${history.length})`}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                    isWidgetMode ? 'px-2 py-1' : 'px-2.5 py-0.5'
+                  } ${
                     historyTab === 'notes'
                       ? 'bg-[#faf3e0] text-[#34180c]'
                       : 'text-[#faf3e0]/75 hover:text-[#faf3e0]'
                   }`}
                 >
-                  Notes {history.length > 0 ? `(${history.length})` : ''}
+                  <FileText className="w-3 h-3 shrink-0" />
+                  {!isWidgetMode && <span>Notes</span>}
+                  {history.length > 0 && (
+                    <span className="text-[10px] opacity-80 font-mono">{history.length}</span>
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => setHistoryTab('files')}
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                  title={`Files (${allFiles.length})`}
+                  className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                    isWidgetMode ? 'px-2 py-1' : 'px-2.5 py-0.5'
+                  } ${
                     historyTab === 'files'
                       ? 'bg-[#faf3e0] text-[#34180c]'
                       : 'text-[#faf3e0]/75 hover:text-[#faf3e0]'
                   }`}
                 >
-                  Files {allFiles.length > 0 ? `(${allFiles.length})` : ''}
+                  <FolderOpen className="w-3 h-3 shrink-0" />
+                  {!isWidgetMode && <span>Files</span>}
+                  {allFiles.length > 0 && (
+                    <span className="text-[10px] opacity-80 font-mono">{allFiles.length}</span>
+                  )}
                 </button>
               </div>
               <div className="flex items-center gap-1">

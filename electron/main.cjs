@@ -1161,6 +1161,7 @@ function startEmbeddedLanServer() {
 let isSwappingWindow = false;
 let ipcRegistered = false;
 let currentIsWidgetMode = false;
+let lastOverlayOpts = { color: '#34180d', symbolColor: '#faf3e0', height: 38 };
 
 function createWindow(options = {}) {
   const isWidget = Boolean(options.isWidget);
@@ -1186,11 +1187,7 @@ function createWindow(options = {}) {
       : {
           // Standard Desktop Mode: Native Windows 11 caption controls + Snap Layouts
           titleBarStyle: 'hidden',
-          titleBarOverlay: {
-            color: '#34180d',
-            symbolColor: '#faf3e0',
-            height: 38,
-          },
+          titleBarOverlay: lastOverlayOpts,
         }),
     transparent: false,
     show: false,
@@ -1353,19 +1350,17 @@ function createWindow(options = {}) {
     });
 
     ipcMain.on('window:set-theme-overlay', (e, opts) => {
+      if (opts && typeof opts.color === 'string' && typeof opts.symbolColor === 'string') {
+        lastOverlayOpts = {
+          color: opts.color,
+          symbolColor: opts.symbolColor,
+          height: 38,
+        };
+      }
       if (!mainWindow || mainWindow.isDestroyed() || currentIsWidgetMode) return;
       try {
-        if (
-          typeof mainWindow.setTitleBarOverlay === 'function' &&
-          opts &&
-          typeof opts.color === 'string' &&
-          typeof opts.symbolColor === 'string'
-        ) {
-          mainWindow.setTitleBarOverlay({
-            color: opts.color,
-            symbolColor: opts.symbolColor,
-            height: 38,
-          });
+        if (typeof mainWindow.setTitleBarOverlay === 'function') {
+          mainWindow.setTitleBarOverlay(lastOverlayOpts);
         }
       } catch {}
     });

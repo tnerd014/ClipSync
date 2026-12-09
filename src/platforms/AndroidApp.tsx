@@ -15,7 +15,9 @@ import {
   ExternalLink,
   Lock,
   Settings,
-  Paperclip
+  Paperclip,
+  FileText,
+  FolderOpen,
 } from 'lucide-react';
 import { NoteState, StickyColor, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { triggerHaptic } from '../utils/device';
@@ -194,16 +196,19 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
         }}
       >
         {/* Left Action Capsule: SwiftUI Minimalist Segmented Pill */}
-        <div className="flex items-center gap-0.5 p-0.5 bg-black/25 backdrop-blur-md rounded-full z-10 shrink-0">
+        <div
+          className="flex items-center gap-0.5 p-0.5 backdrop-blur-md rounded-full z-10 shrink-0"
+          style={{ backgroundColor: theme.headerPillBg }}
+        >
           <button
             onClick={() => {
               triggerHaptic();
               onOpenScanner();
             }}
             title="Scan QR"
-            className="flex items-center gap-1 px-2.5 py-1 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/95 text-[11px] font-medium tracking-tight transition-all shrink-0 cursor-pointer"
+            className="flex items-center gap-1 px-2.5 py-1 hover:bg-black/10 active:scale-95 rounded-full text-current text-[11px] font-medium tracking-tight transition-all shrink-0 cursor-pointer"
           >
-            <Camera className="w-3 h-3 text-[#faf3e0]/80 stroke-[1.8] shrink-0" />
+            <Camera className="w-3 h-3 opacity-80 stroke-[1.8] shrink-0" />
             <span>Scan</span>
             {connectedDevices.length > 0 && (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
@@ -217,9 +222,9 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
                 onOpenPinModal();
               }}
               title="PIN"
-              className="flex items-center gap-1 px-2 py-1 hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/85 text-[11px] font-mono font-medium shrink-0 cursor-pointer transition-all"
+              className="flex items-center gap-1 px-2 py-1 hover:bg-black/10 active:scale-95 rounded-full text-current opacity-85 text-[11px] font-mono font-medium shrink-0 cursor-pointer transition-all"
             >
-              <Lock className="w-2.5 h-2.5 text-[#faf3e0]/70 stroke-[1.8]" />
+              <Lock className="w-2.5 h-2.5 opacity-75 stroke-[1.8]" />
               <span>{pin || 'PIN'}</span>
             </button>
           )}
@@ -231,7 +236,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
                 onOpenTroubleshoot();
               }}
               title="Settings"
-              className="w-6 h-6 flex items-center justify-center hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/75 hover:text-white transition-all shrink-0 cursor-pointer"
+              className="w-6 h-6 flex items-center justify-center hover:bg-black/10 active:scale-95 rounded-full text-current opacity-80 hover:opacity-100 transition-all shrink-0 cursor-pointer"
             >
               <Settings className="w-3 h-3 stroke-[1.8] shrink-0" />
             </button>
@@ -244,7 +249,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
                 onOpenPermissions();
               }}
               title="Permissions"
-              className="w-6 h-6 flex items-center justify-center hover:bg-white/10 active:scale-95 rounded-full text-[#faf3e0]/75 hover:text-white transition-all shrink-0 cursor-pointer"
+              className="w-6 h-6 flex items-center justify-center hover:bg-black/10 active:scale-95 rounded-full text-current opacity-80 hover:opacity-100 transition-all shrink-0 cursor-pointer"
             >
               <ShieldCheck className="w-3 h-3 stroke-[1.8] shrink-0" />
             </button>
@@ -264,7 +269,8 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
             onClick={handleRequestClearNote}
             disabled={!note.content.trim()}
             title="Clear Note"
-            className="w-7 h-7 flex items-center justify-center bg-black/25 hover:bg-white/15 active:scale-90 disabled:opacity-30 disabled:pointer-events-none rounded-full text-[#faf3e0]/95 transition-all cursor-pointer"
+            className="w-7 h-7 flex items-center justify-center hover:bg-black/10 active:scale-90 disabled:opacity-30 disabled:pointer-events-none rounded-full text-current transition-all cursor-pointer"
+            style={{ backgroundColor: theme.headerPillBg }}
           >
             <Trash2 className="w-3.5 h-3.5 stroke-[1.8]" />
           </button>
@@ -471,28 +477,36 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           >
             {/* Sidebar Header: Notes / Files Tabs + Pill Actions */}
             <div className="flex items-center justify-between gap-1.5 pt-0.5">
-              <div className="flex items-center bg-black/30 rounded-full p-0.5">
+              <div className="flex items-center bg-black/30 rounded-full p-0.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setHistoryTab('notes')}
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                  className={`inline-flex items-center gap-1 whitespace-nowrap px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
                     historyTab === 'notes'
                       ? 'bg-[#faf3e0] text-[#34180c]'
                       : 'text-[#faf3e0]/75 hover:text-[#faf3e0]'
                   }`}
                 >
-                  Notes {history.length > 0 ? `(${history.length})` : ''}
+                  <FileText className="w-3 h-3 shrink-0" />
+                  <span>Notes</span>
+                  {history.length > 0 && (
+                    <span className="text-[10px] opacity-80 font-mono">{history.length}</span>
+                  )}
                 </button>
                 <button
                   type="button"
                   onClick={() => setHistoryTab('files')}
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                  className={`inline-flex items-center gap-1 whitespace-nowrap px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
                     historyTab === 'files'
                       ? 'bg-[#faf3e0] text-[#34180c]'
                       : 'text-[#faf3e0]/75 hover:text-[#faf3e0]'
                   }`}
                 >
-                  Files {allFiles.length > 0 ? `(${allFiles.length})` : ''}
+                  <FolderOpen className="w-3 h-3 shrink-0" />
+                  <span>Files</span>
+                  {allFiles.length > 0 && (
+                    <span className="text-[10px] opacity-80 font-mono">{allFiles.length}</span>
+                  )}
                 </button>
               </div>
               <div className="flex items-center gap-1">

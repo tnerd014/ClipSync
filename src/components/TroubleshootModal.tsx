@@ -12,12 +12,14 @@ import {
   Palette,
   RotateCcw,
   Wifi,
+  Info,
 } from 'lucide-react';
 import {
   THEME_COLORS,
   THEME_STYLES,
   ThemeColorId,
   ThemeStyleId,
+  isHexColor,
 } from '../utils/themes';
 import { SaveLocationInfo } from '../types';
 import {
@@ -34,6 +36,8 @@ import {
   parseGitHubRepo,
 } from '../utils/updater';
 import { extractKeyFromUrl } from '../utils/crypto';
+
+type SettingsTab = 'connection' | 'appearance' | 'downloads' | 'about';
 
 interface TroubleshootModalProps {
   isOpen: boolean;
@@ -132,6 +136,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   themeColor = 'default',
   onChangeTheme,
 }) => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>('appearance');
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [editIp, setEditIp] = useState(lanIp);
   const [editPort, setEditPort] = useState(String(lanPort));
@@ -140,7 +145,6 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   const [editKey, setEditKey] = useState(e2eeKey);
   const [showKey, setShowKey] = useState(false);
 
-  // Manual GitHub update checker state (disabled on Play Store builds)
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<{ text: string; tone: 'muted' | 'ok' | 'warn' } | null>(
     null
@@ -157,9 +161,9 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
   const [scanningLan, setScanningLan] = useState(false);
   const [discoveredPcs, setDiscoveredPcs] = useState<Array<{ ip: string; port: number; name: string }>>([]);
   const [lanScanDone, setLanScanDone] = useState(false);
+
   const isElectronApp =
     typeof window !== 'undefined' && Boolean((window as any).electronAPI?.isElectron);
-  const [showDesktopConn, setShowDesktopConn] = useState(!isElectronApp);
   const hasNativeLanDiscovery =
     typeof window !== 'undefined' && typeof (window as any).NoteJotterLan?.discoverHosts === 'function';
 
@@ -196,23 +200,28 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       setScanningLan(false);
       setDiscoveredPcs([]);
       setLanScanDone(false);
-      setShowDesktopConn(!isElectronApp);
+      setActiveTab(isElectronApp ? 'appearance' : 'connection');
       if (!IS_PLAY_STORE_BUILD) {
         const existingRepo = getConfiguredGitHubRepo();
         setRepoInput(existingRepo);
         setShowRepoInput(false);
       }
     }
-  }, [isOpen, lanIp, lanPort, pin, sessionId, e2eeKey]);
+  }, [isOpen, lanIp, lanPort, pin, sessionId, e2eeKey, isElectronApp]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
   const isUrlMode = /^(https?|wss?):\/\//i.test(editIp.trim());
   const showRoomField = isUrlMode || Boolean(editRoom.trim());
-  const isFullPageMobile =
-    typeof window !== 'undefined' &&
-    !(window as any).electronAPI?.isElectron &&
-    (Boolean((window as any).Capacitor) || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
 
   const handleAddressChange = (val: string) => {
     const parsed = tryParseInviteLink(val);
@@ -276,7 +285,8 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     }
   };
 
-  const saveSettingsNow = () => {
+  const handleSaveSettings = (e: React.FormEvent) => {
+    e.preventDefault();
     if (onUpdateTarget) {
       const parsed = tryParseInviteLink(editIp);
       const cleanIp = parsed ? parsed.host : editIp.trim();
@@ -288,11 +298,6 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       onUpdateTarget(cleanIp, cleanPort, cleanPin, cleanKey, cleanRoom);
       onClose();
     }
-  };
-
-  const handleSaveSettings = (e: React.FormEvent) => {
-    e.preventDefault();
-    saveSettingsNow();
   };
 
   const handleManualUpdateCheck = async () => {
@@ -325,9 +330,7 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     if (result.status === 'update-available') {
       onClose();
     } else if (result.status === 'up-to-date') {
-      setUpdateMsg({ text: `Up to date (v${result.currentVersion})`, tone: 'ok' });
-    } else if (result.status === 'offline') {
-      setUpdateMsg({ text: 'Offline — check when connected', tone: 'muted' });
+      setUpdateMsg({ text: `You're on the latest (v${result.currentVersion})`, tone: 'ok' });
     } else if (result.status === 'unconfigured') {
       setShowRepoInput(true);
       setUpdateMsg({ text: 'Paste your GitHub repo link', tone: 'muted' });
@@ -336,532 +339,562 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     }
   };
 
+  const tabs: Array<{ id: SettingsTab; label: string; icon: React.FC<{ className?: string }> }> = [
+    ...(onChangeTheme ? [{ id: 'appearance' as const, label: 'Appearance', icon: Palette }] : []),
+    { id: 'connection', label: 'Connection', icon: Wifi },
+    { id: 'downloads', label: 'Downloads', icon: FolderOpen },
+    { id: 'about', label: 'About', icon: Info },
+  ];
+
   return (
-    <div
-      className={
-        isFullPageMobile
-          ? 'fixed inset-0 z-50 bg-[#121214] text-neutral-100 flex flex-col select-none animate-in fade-in duration-150'
-          : 'fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/65 backdrop-blur-sm animate-in fade-in'
-      }
-      onClick={isFullPageMobile ? undefined : onClose}
-    >
-      {isFullPageMobile && (
-        <header className="shrink-0 px-4 py-3 border-b border-white/[0.08] bg-[#18181b]/95 backdrop-blur-xl flex items-center justify-between gap-2">
+    <div className="fixed inset-0 z-50 bg-[#121214] text-neutral-100 flex flex-col select-none animate-in fade-in duration-150">
+      {/* Top Bar (respects Windows 11 native titlebar overlay when in Electron) */}
+      <header
+        className={`shrink-0 h-11 px-3 border-b border-white/[0.08] bg-[#18181b] flex items-center justify-between gap-2 ${
+          isElectronApp ? 'pr-[140px]' : ''
+        }`}
+        style={isElectronApp ? ({ WebkitAppRegion: 'drag' } as any) : undefined}
+      >
+        <div
+          className="flex items-center gap-2 min-w-0"
+          style={isElectronApp ? ({ WebkitAppRegion: 'no-drag' } as any) : undefined}
+        >
           <button
             type="button"
             onClick={onClose}
             aria-label="Back"
-            className="w-9 h-9 rounded-full bg-white/[0.07] hover:bg-white/15 active:scale-95 flex items-center justify-center text-neutral-100 transition-all cursor-pointer"
+            className="w-8 h-8 rounded-full bg-white/[0.07] hover:bg-white/15 active:scale-95 flex items-center justify-center text-neutral-100 transition-all cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>
-          <div className="flex items-center gap-1.5">
-            <span className="text-sm font-semibold text-white tracking-tight">Settings</span>
-            {e2eeEnabled && <Lock className="w-3.5 h-3.5 text-emerald-400" />}
-          </div>
-          <button
-            type="button"
-            onClick={saveSettingsNow}
-            className="px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-xs font-semibold text-white transition-all cursor-pointer"
-          >
-            Save
-          </button>
-        </header>
-      )}
-
-      <div
-        className={
-          isFullPageMobile
-            ? 'flex-1 overflow-y-auto px-4 py-4'
-            : 'w-full max-w-[min(340px,calc(100vw-24px))] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-4 text-neutral-100 space-y-3 select-none'
-        }
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className={isFullPageMobile ? 'w-full max-w-md mx-auto space-y-4 pb-8' : 'space-y-3'}>
-          {!isFullPageMobile && (
-            <div className="flex items-center justify-between">
-              <span className="w-10" aria-hidden="true" />
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs font-semibold text-neutral-200 tracking-tight">
-                  Settings
-                </span>
-                {e2eeEnabled && <Lock className="w-3 h-3 text-emerald-400" />}
-              </div>
-              <button
-                type="button"
-                onClick={onClose}
-                className="text-[11px] font-medium text-neutral-400 hover:text-white transition-colors cursor-pointer w-10 text-right"
-              >
-                Done
-              </button>
-            </div>
-          )}
-
-          {isElectronApp && !showDesktopConn ? (
-            <button
-              type="button"
-              onClick={() => setShowDesktopConn(true)}
-              className="w-full px-3 py-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.11] text-[11px] font-medium text-neutral-300 flex items-center justify-between transition-all cursor-pointer"
-            >
-              <span>Advanced / Remote Connection</span>
-              <span className="font-mono text-[10px] text-neutral-400">{editIp || 'LAN'}</span>
-            </button>
-          ) : (
-          <form
-            onSubmit={handleSaveSettings}
-            className={
-              isFullPageMobile
-                ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3'
-                : 'space-y-2'
-            }
-          >
-            {isFullPageMobile && (
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-                Connection
-              </p>
-            )}
-          <div className="grid grid-cols-3 gap-1.5">
-            <input
-              type="text"
-              value={editIp}
-              onChange={(e) => handleAddressChange(e.target.value)}
-              placeholder="IP, https://, or link"
-              autoComplete="off"
-              spellCheck={false}
-              className="col-span-2 px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
-            />
-            <input
-              type="text"
-              value={editPort}
-              onChange={(e) => setEditPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
-              placeholder={isUrlMode ? '443' : '8432'}
-              disabled={isUrlMode}
-              className="col-span-1 px-2 py-1.5 bg-white/[0.07] disabled:opacity-40 rounded-xl font-mono text-[11px] text-white text-center outline-none placeholder:text-neutral-500"
-            />
-          </div>
-
-          {hasNativeLanDiscovery && (
-            <div className="space-y-1">
-              <button
-                type="button"
-                onClick={runLanDiscovery}
-                disabled={scanningLan}
-                className="w-full py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 active:scale-[0.98] text-emerald-300 rounded-xl text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all"
-              >
-                <Wifi className={`w-3 h-3 ${scanningLan ? 'animate-pulse' : ''}`} />
-                <span>{scanningLan ? 'Scanning Wi-Fi...' : 'Find PC on Wi-Fi'}</span>
-              </button>
-              {discoveredPcs.length > 0 && (
-                <div className="space-y-1">
-                  {discoveredPcs.map((pc) => (
-                    <button
-                      key={`${pc.ip}:${pc.port}`}
-                      type="button"
-                      onClick={() => {
-                        setEditIp(pc.ip);
-                        setEditPort(String(pc.port));
-                        setEditRoom('');
-                        setTestStatus('idle');
-                      }}
-                      className="w-full px-2.5 py-1.5 bg-white/[0.07] hover:bg-white/15 rounded-xl text-left flex items-center justify-between gap-2 cursor-pointer transition-all"
-                    >
-                      <span className="text-[11px] font-medium text-neutral-100 truncate">
-                        {pc.name}
-                      </span>
-                      <span className="font-mono text-[10px] text-emerald-300 shrink-0">
-                        {pc.ip}:{pc.port}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {lanScanDone && discoveredPcs.length === 0 && (
-                <p className="text-[10px] text-neutral-400 text-center">
-                  No PC found on this Wi-Fi — open NoteJotter on PC
-                </p>
-              )}
-            </div>
-          )}
-
-          {showRoomField && (
-            <input
-              type="text"
-              value={editRoom}
-              onChange={(e) => setEditRoom(sanitizeRoom(e.target.value))}
-              placeholder="Room ID (for hosted https://)"
-              autoComplete="off"
-              spellCheck={false}
-              className="w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-white tracking-wider uppercase outline-none placeholder:text-neutral-500 placeholder:normal-case placeholder:tracking-normal"
-            />
-          )}
-
-          <div className="flex items-center gap-1.5">
-            <input
-              type="text"
-              inputMode="numeric"
-              maxLength={4}
-              value={editPin}
-              onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-              placeholder="PIN"
-              autoComplete="off"
-              className="w-20 px-2 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[11px] text-amber-300 font-bold tracking-widest text-center outline-none placeholder:text-neutral-500"
-            />
-            <button
-              type="button"
-              onClick={runNetworkDiagnostic}
-              disabled={testStatus === 'testing' || !editIp.trim()}
-              className="flex-1 py-1.5 bg-white/[0.07] hover:bg-white/15 disabled:opacity-40 active:scale-[0.98] text-neutral-200 rounded-xl text-xs font-medium flex items-center justify-center gap-1 cursor-pointer transition-all"
-            >
-              <RefreshCw className={`w-3 h-3 ${testStatus === 'testing' ? 'animate-spin' : ''}`} />
-              <span>Ping</span>
-            </button>
-          </div>
-
-          {/* Optional E2EE Key Row */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between px-0.5">
-              <span className="flex items-center gap-1 text-[10px] text-neutral-400">
-                <Lock className="w-2.5 h-2.5 text-emerald-400" />
-                <span>E2EE Key</span>
-              </span>
-              {editKey && (
-                <button
-                  type="button"
-                  onClick={() => setEditKey('')}
-                  className="text-[10px] text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            <div className="flex items-center bg-white/[0.07] rounded-xl px-2.5 py-1.5 gap-1.5">
-              <input
-                type={showKey ? 'text' : 'password'}
-                value={editKey}
-                onChange={(e) => setEditKey(e.target.value)}
-                placeholder="Optional key or passphrase"
-                autoComplete="off"
-                spellCheck={false}
-                className="flex-1 min-w-0 bg-transparent font-mono text-[11px] text-white outline-none placeholder:text-neutral-500"
-              />
-              <button
-                type="button"
-                onClick={() => setShowKey((v) => !v)}
-                title={showKey ? 'Hide key' : 'Show key'}
-                className="text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0"
-              >
-                {showKey ? (
-                  <EyeOff className="w-3.5 h-3.5" />
-                ) : (
-                  <Eye className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {testStatus === 'success' && (
-            <div className="flex items-center justify-center gap-1 text-[11px] text-emerald-400">
-              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-              <span>Reachable</span>
-            </div>
-          )}
-          {testStatus === 'failed' && (
-            <div className="flex items-center justify-center gap-1 text-[10px] text-red-400">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span>Blocked by Firewall or Wi-Fi</span>
-            </div>
-          )}
-
-          {!isFullPageMobile && (
-            <div className="grid grid-cols-2 gap-2 pt-0.5">
-              <button
-                type="button"
-                onClick={() => (isElectronApp ? setShowDesktopConn(false) : onClose())}
-                className="py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer"
-              >
-                {isElectronApp ? 'Hide' : 'Close'}
-              </button>
-              <button
-                type="submit"
-                className="py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-xs font-semibold text-white transition-all cursor-pointer"
-              >
-                Save
-              </button>
-            </div>
-          )}
-        </form>
-          )}
-
-        {/* Minimalist Appearance (Theme Style + Color Tint) */}
-        {onChangeTheme && (
-          <div
-            className={
-              isFullPageMobile
-                ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3'
-                : 'pt-2 border-t border-white/[0.08] space-y-2'
-            }
-          >
-            <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
-              <span className="inline-flex items-center gap-1 font-medium">
-                <Palette className="w-3 h-3 text-emerald-400" />
-                <span>Appearance</span>
-              </span>
-              <span className="text-[10px] text-neutral-500">
-                {THEME_STYLES.find((s) => s.id === themeStyle)?.label}
-              </span>
-            </div>
-
-            {/* 5 Mainstream Notepad Styles */}
-            <div className="grid grid-cols-5 gap-1.5">
-              {THEME_STYLES.map((st) => {
-                const active = st.id === themeStyle;
-                return (
-                  <button
-                    key={st.id}
-                    type="button"
-                    onClick={() => onChangeTheme(st.id, themeColor)}
-                    title={st.label}
-                    className={`flex flex-col items-center gap-1 p-1 rounded-xl border transition-all cursor-pointer active:scale-95 ${
-                      active
-                        ? 'border-emerald-400 bg-white/10'
-                        : 'border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08]'
-                    }`}
-                  >
-                    <span
-                      className="w-full h-6 rounded-lg overflow-hidden border border-black/20 flex flex-col"
-                      style={{ backgroundColor: st.previewBg }}
-                    >
-                      <span
-                        className="w-full h-2 block"
-                        style={{ backgroundColor: st.previewHeader }}
-                      />
-                    </span>
-                    <span className="text-[9px] font-medium text-neutral-300 truncate w-full text-center leading-tight">
-                      {st.label.split(' ')[0]}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* 6 Minimalist Color Tints for the Active Theme */}
-            <div className="flex items-center justify-between gap-1.5 pt-0.5">
-              {THEME_COLORS.map((col) => {
-                const active = col.id === themeColor;
-                return (
-                  <button
-                    key={col.id}
-                    type="button"
-                    onClick={() => onChangeTheme(themeStyle, col.id)}
-                    title={col.label}
-                    aria-label={`Color ${col.label}`}
-                    className={`flex-1 h-6 rounded-full flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
-                      active ? 'ring-2 ring-white ring-offset-2 ring-offset-[#1c1c1e]' : 'opacity-80 hover:opacity-100'
-                    }`}
-                    style={{ backgroundColor: col.swatch }}
-                  />
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Download Save Location (Default: Downloads on mobile & desktop) */}
-        <div
-          className={
-            isFullPageMobile
-              ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-2.5'
-              : 'pt-2 border-t border-white/[0.08] space-y-1.5'
-          }
-        >
-          <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
-            <span className="inline-flex items-center gap-1">
-              <FolderOpen className="w-2.5 h-2.5 text-emerald-400" />
-              <span>Save files to</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-sm font-semibold text-white tracking-tight truncate">
+              Settings
             </span>
-            {saveLocation.canChange && (saveLocation.isCustom || saveLocation.mode === 'subfolder') && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const reset = await resetNativeSaveLocation();
-                  if (reset) setSaveLocation(reset);
-                }}
-                className="inline-flex items-center gap-0.5 text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-2.5 h-2.5" />
-                <span>Default</span>
-              </button>
-            )}
+            {e2eeEnabled && <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
           </div>
-
-          {saveLocation.presets && saveLocation.canChange ? (
-            <div className="space-y-1.5">
-              <div className="grid grid-cols-2 gap-1 p-0.5 bg-white/[0.06] rounded-xl">
-                {saveLocation.presets.map((preset) => {
-                  const isActive =
-                    (preset.id === 'downloads' && saveLocation.mode === 'default') ||
-                    (preset.id === 'downloads_notejotter' && saveLocation.mode === 'subfolder');
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={async () => {
-                        const updated = await setAndroidSavePreset(preset.id);
-                        if (updated) setSaveLocation(updated);
-                      }}
-                      className={`py-1 px-1.5 rounded-lg text-[10px] font-medium truncate transition-all cursor-pointer ${
-                        isActive
-                          ? 'bg-white/18 text-white shadow-sm'
-                          : 'text-neutral-400 hover:text-neutral-200'
-                      }`}
-                    >
-                      {preset.id === 'downloads' ? 'Downloads' : 'NoteJotter'}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center justify-between gap-1.5 bg-white/[0.07] rounded-xl px-2.5 py-1.5">
-                <span
-                  className="text-[10px] font-mono text-neutral-200 truncate min-w-0 flex-1"
-                  title={saveLocation.label}
-                >
-                  {saveLocation.label}
-                </span>
-                <button
-                  type="button"
-                  disabled={pickingFolder}
-                  onClick={async () => {
-                    setPickingFolder(true);
-                    const updated = await pickNativeSaveFolder();
-                    if (updated) {
-                      setSaveLocation(updated);
-                      setPickingFolder(false);
-                    } else {
-                      setTimeout(() => setPickingFolder(false), 1500);
-                    }
-                  }}
-                  className="px-2 py-0.5 rounded-md bg-white/12 hover:bg-white/22 active:scale-95 text-[10px] font-medium text-white shrink-0 transition-all cursor-pointer"
-                >
-                  {pickingFolder ? 'Opening...' : 'Choose'}
-                </button>
-              </div>
-            </div>
-          ) : saveLocation.canChange ? (
-            <div className="flex items-center justify-between gap-1.5 bg-white/[0.07] rounded-xl px-2.5 py-1.5">
-              <span
-                className="text-[10px] font-mono text-neutral-200 truncate min-w-0 flex-1"
-                title={saveLocation.fullPath || saveLocation.label}
-              >
-                {saveLocation.label}
-              </span>
-              <button
-                type="button"
-                disabled={pickingFolder}
-                onClick={async () => {
-                  setPickingFolder(true);
-                  const updated = await pickNativeSaveFolder();
-                  if (updated) setSaveLocation(updated);
-                  setPickingFolder(false);
-                }}
-                className="px-2 py-0.5 rounded-md bg-white/12 hover:bg-white/22 active:scale-95 text-[10px] font-medium text-white shrink-0 transition-all cursor-pointer"
-              >
-                {pickingFolder ? '...' : 'Change'}
-              </button>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-1.5 bg-white/[0.05] rounded-xl px-2.5 py-1.5">
-              <span className="text-[10px] font-mono text-neutral-300 truncate">
-                Downloads
-              </span>
-              <span className="text-[9px] text-neutral-500 shrink-0">Browser default</span>
-            </div>
-          )}
         </div>
+      </header>
 
-        {/* Manual Update Checker (Windows PC & direct GitHub APK only — stripped on Play Store AAB) */}
-        {!IS_PLAY_STORE_BUILD && onCheckForUpdates && (
-          <div
-            className={
-              isFullPageMobile
-                ? 'bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-2.5'
-                : 'pt-2 border-t border-white/[0.08] space-y-1.5'
-            }
-          >
-            <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
-              <span>Version v{appVersion}</span>
-              {skippedVersion ? (
-                <span className="text-amber-300/80">Skipped v{skippedVersion}</span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setShowRepoInput((v) => !v)}
-                  className="hover:text-neutral-200 transition-colors cursor-pointer"
-                >
-                  {showRepoInput ? 'Hide repo' : 'Source'}
-                </button>
-              )}
-            </div>
-
-            {showRepoInput && (
-              <input
-                type="text"
-                value={repoInput}
-                onChange={(e) => setRepoInput(e.target.value)}
-                placeholder="owner/repo or GitHub URL"
-                autoComplete="off"
-                spellCheck={false}
-                className="w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[10px] text-white outline-none placeholder:text-neutral-500"
-              />
-            )}
-
-            <button
-              type="button"
-              onClick={handleManualUpdateCheck}
-              disabled={checkingUpdate}
-              className="w-full py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/15 disabled:opacity-40 active:scale-[0.98] text-[11px] font-medium text-neutral-200 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-            >
-              {checkingUpdate ? (
-                <RefreshCw className="w-3 h-3 animate-spin" />
-              ) : (
-                <ArrowDownToLine className="w-3 h-3 text-emerald-400" />
-              )}
-              <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
-            </button>
-
-            {updateMsg && (
-              <p
-                className={`text-[10px] text-center leading-snug ${
-                  updateMsg.tone === 'ok'
-                    ? 'text-emerald-400'
-                    : updateMsg.tone === 'warn'
-                    ? 'text-amber-300/90'
-                    : 'text-neutral-400'
+      {/* Responsive Body: Left Sidebar on Desktop (>= 540px), Top Pill Tabs on Mobile & Widget Mode */}
+      <div className="flex-1 flex flex-col sm:flex-row min-h-0 overflow-hidden">
+        {/* Sidebar / Responsive Tab Bar (icon-only on ultra-narrow widget widths, labels on mobile & desktop) */}
+        <nav className="shrink-0 border-b sm:border-b-0 sm:border-r border-white/[0.08] bg-[#161619] px-2.5 py-2 sm:p-3 sm:w-44 flex sm:flex-col justify-around sm:justify-start gap-1 overflow-x-auto">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                title={tab.label}
+                aria-label={tab.label}
+                className={`flex items-center justify-center sm:justify-start gap-2 px-3 py-2 rounded-xl text-xs font-medium whitespace-nowrap transition-all cursor-pointer shrink-0 ${
+                  isActive
+                    ? 'bg-white/12 text-white shadow-sm'
+                    : 'text-neutral-400 hover:text-neutral-200 hover:bg-white/[0.05]'
                 }`}
               >
-                {updateMsg.text}
-              </p>
+                <Icon
+                  className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${
+                    isActive ? 'text-emerald-400' : 'text-neutral-400'
+                  }`}
+                />
+                <span className="hidden min-[360px]:inline">{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Active Tab Content Stage */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          <div className="w-full max-w-md mx-auto space-y-4">
+            {/* TAB 1: APPEARANCE */}
+            {activeTab === 'appearance' && onChangeTheme && (
+              <section className="space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Appearance</h2>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Choose a notepad style and customize its color tint.
+                  </p>
+                </div>
+
+                <div className="bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-neutral-200">Theme Style</span>
+                    <span className="text-neutral-400">
+                      {THEME_STYLES.find((s) => s.id === themeStyle)?.label}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
+                    {THEME_STYLES.map((st) => {
+                      const active = st.id === themeStyle;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => onChangeTheme(st.id, themeColor)}
+                          className={`flex flex-col items-center gap-1.5 p-1.5 rounded-xl border transition-all cursor-pointer active:scale-95 ${
+                            active
+                              ? 'border-emerald-400 bg-white/10'
+                              : 'border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          <span
+                            className="w-full h-9 rounded-lg overflow-hidden border border-black/25 flex flex-col"
+                            style={{ backgroundColor: st.previewBg }}
+                          >
+                            <span
+                              className="w-full h-2.5 block"
+                              style={{ backgroundColor: st.previewHeader }}
+                            />
+                          </span>
+                          <span className="text-[10px] font-medium text-neutral-200 truncate w-full text-center">
+                            {st.label.split(' ')[0]}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-neutral-200">Color Tint</span>
+                    <span className="font-mono text-[11px] text-neutral-400">
+                      {isHexColor(themeColor)
+                        ? themeColor.toUpperCase()
+                        : THEME_COLORS.find((c) => c.id === themeColor)?.label}
+                    </span>
+                  </div>
+
+                  {/* Quick curated swatches */}
+                  <div className="grid grid-cols-6 gap-2">
+                    {THEME_COLORS.map((col) => {
+                      const active = col.id === themeColor;
+                      return (
+                        <button
+                          key={col.id}
+                          type="button"
+                          onClick={() => onChangeTheme(themeStyle, col.id)}
+                          title={col.label}
+                          aria-label={`Color ${col.label}`}
+                          className={`h-8 rounded-full transition-all cursor-pointer active:scale-95 ${
+                            active
+                              ? 'ring-2 ring-white ring-offset-2 ring-offset-[#1c1c1e]'
+                              : 'opacity-80 hover:opacity-100'
+                          }`}
+                          style={{ backgroundColor: col.swatch }}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {/* Unrestricted Custom Color Picker */}
+                  <label className="flex items-center justify-between gap-3 pt-2 border-t border-white/[0.07] cursor-pointer">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-neutral-200">Custom Color</p>
+                      <p className="text-[11px] text-neutral-400">Pick any color for this theme</p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        type="color"
+                        value={isHexColor(themeColor) ? themeColor : '#0284c7'}
+                        onChange={(e) => onChangeTheme(themeStyle, e.target.value as `#${string}`)}
+                        aria-label="Pick custom theme color"
+                        className="w-9 h-9 rounded-xl bg-transparent border border-white/15 cursor-pointer p-0.5"
+                      />
+                    </div>
+                  </label>
+                </div>
+              </section>
+            )}
+
+            {/* TAB 2: CONNECTION */}
+            {activeTab === 'connection' && (
+              <section className="space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Connection & Security</h2>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Configure local Wi-Fi pairing, PIN, and end-to-end encryption key.
+                  </p>
+                </div>
+
+                <form
+                  onSubmit={handleSaveSettings}
+                  className="bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3"
+                >
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={editIp}
+                      onChange={(e) => handleAddressChange(e.target.value)}
+                      placeholder="IP, https://, or link"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="col-span-2 px-3 py-2 bg-white/[0.07] rounded-xl font-mono text-xs text-white outline-none placeholder:text-neutral-500"
+                    />
+                    <input
+                      type="text"
+                      value={editPort}
+                      onChange={(e) => setEditPort(e.target.value.replace(/\D/g, '').slice(0, 5))}
+                      placeholder={isUrlMode ? '443' : '8432'}
+                      disabled={isUrlMode}
+                      className="col-span-1 px-2 py-2 bg-white/[0.07] disabled:opacity-40 rounded-xl font-mono text-xs text-white text-center outline-none placeholder:text-neutral-500"
+                    />
+                  </div>
+
+                  {hasNativeLanDiscovery && (
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={runLanDiscovery}
+                        disabled={scanningLan}
+                        className="w-full py-2 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 active:scale-[0.98] text-emerald-300 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                      >
+                        <Wifi className={`w-3.5 h-3.5 ${scanningLan ? 'animate-pulse' : ''}`} />
+                        <span>{scanningLan ? 'Scanning Wi-Fi...' : 'Find PC on Wi-Fi'}</span>
+                      </button>
+                      {discoveredPcs.length > 0 && (
+                        <div className="space-y-1">
+                          {discoveredPcs.map((pc) => (
+                            <button
+                              key={`${pc.ip}:${pc.port}`}
+                              type="button"
+                              onClick={() => {
+                                setEditIp(pc.ip);
+                                setEditPort(String(pc.port));
+                                setEditRoom('');
+                                setTestStatus('idle');
+                              }}
+                              className="w-full px-3 py-2 bg-white/[0.07] hover:bg-white/15 rounded-xl text-left flex items-center justify-between gap-2 cursor-pointer transition-all"
+                            >
+                              <span className="text-xs font-medium text-neutral-100 truncate">
+                                {pc.name}
+                              </span>
+                              <span className="font-mono text-[11px] text-emerald-300 shrink-0">
+                                {pc.ip}:{pc.port}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {lanScanDone && discoveredPcs.length === 0 && (
+                        <p className="text-[11px] text-neutral-400 text-center">
+                          No PC found on this Wi-Fi — open NoteJotter on PC
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {showRoomField && (
+                    <input
+                      type="text"
+                      value={editRoom}
+                      onChange={(e) => setEditRoom(sanitizeRoom(e.target.value))}
+                      placeholder="Room ID (for hosted https://)"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full px-3 py-2 bg-white/[0.07] rounded-xl font-mono text-xs text-white tracking-wider uppercase outline-none placeholder:text-neutral-500 placeholder:normal-case placeholder:tracking-normal"
+                    />
+                  )}
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={editPin}
+                      onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="PIN"
+                      autoComplete="off"
+                      className="w-24 px-2.5 py-2 bg-white/[0.07] rounded-xl font-mono text-xs text-amber-300 font-bold tracking-widest text-center outline-none placeholder:text-neutral-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={runNetworkDiagnostic}
+                      disabled={testStatus === 'testing' || !editIp.trim()}
+                      className="flex-1 py-2 bg-white/[0.07] hover:bg-white/15 disabled:opacity-40 active:scale-[0.98] text-neutral-200 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${testStatus === 'testing' ? 'animate-spin' : ''}`} />
+                      <span>Ping</span>
+                    </button>
+                  </div>
+
+                  {/* E2EE Key */}
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between px-0.5">
+                      <span className="flex items-center gap-1 text-[11px] text-neutral-400">
+                        <Lock className="w-3 h-3 text-emerald-400" />
+                        <span>E2EE Key</span>
+                      </span>
+                      {editKey && (
+                        <button
+                          type="button"
+                          onClick={() => setEditKey('')}
+                          className="text-[11px] text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center bg-white/[0.07] rounded-xl px-3 py-2 gap-2">
+                      <input
+                        type={showKey ? 'text' : 'password'}
+                        value={editKey}
+                        onChange={(e) => setEditKey(e.target.value)}
+                        placeholder="Optional key or passphrase"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="flex-1 min-w-0 bg-transparent font-mono text-xs text-white outline-none placeholder:text-neutral-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowKey((v) => !v)}
+                        title={showKey ? 'Hide key' : 'Show key'}
+                        className="text-neutral-400 hover:text-white transition-colors cursor-pointer shrink-0"
+                      >
+                        {showKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {testStatus === 'success' && (
+                    <div className="flex items-center justify-center gap-1.5 text-xs text-emerald-400">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>Reachable</span>
+                    </div>
+                  )}
+                  {testStatus === 'failed' && (
+                    <div className="flex items-center justify-center gap-1.5 text-xs text-red-400">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>Blocked by Firewall or Wi-Fi</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-xs font-semibold text-white transition-all cursor-pointer"
+                  >
+                    Save Connection
+                  </button>
+                </form>
+              </section>
+            )}
+
+            {/* TAB 3: DOWNLOADS */}
+            {activeTab === 'downloads' && (
+              <section className="space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Downloads</h2>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Choose where incoming peer-to-peer files are saved on this device.
+                  </p>
+                </div>
+
+                <div className="bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs text-neutral-400">
+                    <span className="inline-flex items-center gap-1.5 text-neutral-200 font-medium">
+                      <FolderOpen className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Save files to</span>
+                    </span>
+                    {saveLocation.canChange &&
+                      (saveLocation.isCustom || saveLocation.mode === 'subfolder') && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const reset = await resetNativeSaveLocation();
+                            if (reset) setSaveLocation(reset);
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset</span>
+                        </button>
+                      )}
+                  </div>
+
+                  {saveLocation.presets && saveLocation.canChange ? (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-2 gap-1.5 p-1 bg-white/[0.06] rounded-xl">
+                        {saveLocation.presets.map((preset) => {
+                          const isActive =
+                            (preset.id === 'downloads' && saveLocation.mode === 'default') ||
+                            (preset.id === 'downloads_notejotter' &&
+                              saveLocation.mode === 'subfolder');
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={async () => {
+                                const updated = await setAndroidSavePreset(preset.id);
+                                if (updated) setSaveLocation(updated);
+                              }}
+                              className={`py-1.5 px-2 rounded-lg text-xs font-medium truncate transition-all cursor-pointer ${
+                                isActive
+                                  ? 'bg-white/18 text-white shadow-sm'
+                                  : 'text-neutral-400 hover:text-neutral-200'
+                              }`}
+                            >
+                              {preset.id === 'downloads' ? 'Downloads' : 'NoteJotter'}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 bg-white/[0.07] rounded-xl px-3 py-2">
+                        <span
+                          className="text-xs font-mono text-neutral-200 truncate min-w-0 flex-1"
+                          title={saveLocation.label}
+                        >
+                          {saveLocation.label}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={pickingFolder}
+                          onClick={async () => {
+                            setPickingFolder(true);
+                            const updated = await pickNativeSaveFolder();
+                            if (updated) {
+                              setSaveLocation(updated);
+                              setPickingFolder(false);
+                            } else {
+                              setTimeout(() => setPickingFolder(false), 1500);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-white/12 hover:bg-white/22 active:scale-95 text-xs font-medium text-white shrink-0 transition-all cursor-pointer"
+                        >
+                          {pickingFolder ? 'Opening...' : 'Choose'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : saveLocation.canChange ? (
+                    <div className="flex items-center justify-between gap-2 bg-white/[0.07] rounded-xl px-3 py-2">
+                      <span
+                        className="text-xs font-mono text-neutral-200 truncate min-w-0 flex-1"
+                        title={saveLocation.fullPath || saveLocation.label}
+                      >
+                        {saveLocation.label}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={pickingFolder}
+                        onClick={async () => {
+                          setPickingFolder(true);
+                          const updated = await pickNativeSaveFolder();
+                          if (updated) setSaveLocation(updated);
+                          setPickingFolder(false);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white/12 hover:bg-white/22 active:scale-95 text-xs font-medium text-white shrink-0 transition-all cursor-pointer"
+                      >
+                        {pickingFolder ? '...' : 'Change'}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 bg-white/[0.05] rounded-xl px-3 py-2">
+                      <span className="text-xs font-mono text-neutral-300 truncate">Downloads</span>
+                      <span className="text-[11px] text-neutral-500 shrink-0">Browser default</span>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* TAB 4: ABOUT & UPDATES */}
+            {activeTab === 'about' && (
+              <section className="space-y-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">About NoteJotter</h2>
+                  <p className="text-xs text-neutral-400 mt-0.5">
+                    Private offline sticky notes & local encrypted sync.
+                  </p>
+                </div>
+
+                <div className="bg-[#1c1c1e] border border-white/[0.07] rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-neutral-300 font-medium">Version</span>
+                    <span className="font-mono text-neutral-400">v{appVersion}</span>
+                  </div>
+
+                  {!IS_PLAY_STORE_BUILD && onCheckForUpdates && (
+                    <div className="space-y-2 pt-2 border-t border-white/[0.07]">
+                      <div className="flex items-center justify-between text-[11px] text-neutral-400">
+                        <span>Updates</span>
+                        {skippedVersion ? (
+                          <span className="text-amber-300/80">Skipped v{skippedVersion}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setShowRepoInput((v) => !v)}
+                            className="hover:text-neutral-200 transition-colors cursor-pointer"
+                          >
+                            {showRepoInput ? 'Hide source' : 'Source'}
+                          </button>
+                        )}
+                      </div>
+
+                      {showRepoInput && (
+                        <input
+                          type="text"
+                          value={repoInput}
+                          onChange={(e) => setRepoInput(e.target.value)}
+                          placeholder="owner/repo or GitHub URL"
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="w-full px-3 py-2 bg-white/[0.07] rounded-xl font-mono text-xs text-white outline-none placeholder:text-neutral-500"
+                        />
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleManualUpdateCheck}
+                        disabled={checkingUpdate}
+                        className="w-full py-2 rounded-xl bg-white/[0.08] hover:bg-white/15 disabled:opacity-40 active:scale-[0.98] text-xs font-medium text-neutral-100 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                      >
+                        {checkingUpdate ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ArrowDownToLine className="w-3.5 h-3.5 text-emerald-400" />
+                        )}
+                        <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
+                      </button>
+
+                      {updateMsg && (
+                        <p
+                          className={`text-xs text-center leading-snug ${
+                            updateMsg.tone === 'ok'
+                              ? 'text-emerald-400'
+                              : updateMsg.tone === 'warn'
+                                ? 'text-amber-300/90'
+                                : 'text-neutral-400'
+                          }`}
+                        >
+                          {updateMsg.text}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {onOpenPrivacy && (
+                    <div className="pt-2 border-t border-white/[0.07]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenPrivacy();
+                        }}
+                        className="w-full py-2 rounded-xl bg-white/[0.05] hover:bg-white/10 text-xs font-medium text-neutral-300 hover:text-white transition-all cursor-pointer"
+                      >
+                        Privacy Policy
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </section>
             )}
           </div>
-        )}
-
-        {/* Footer Version (Play Store) & Privacy Policy Link */}
-        <div className="flex items-center justify-center gap-2 pt-0.5 text-[10px] text-neutral-400">
-          {IS_PLAY_STORE_BUILD && <span>v{appVersion}</span>}
-          {IS_PLAY_STORE_BUILD && onOpenPrivacy && <span>·</span>}
-          {onOpenPrivacy && (
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenPrivacy();
-              }}
-              className="hover:text-neutral-200 transition-colors cursor-pointer"
-            >
-              Privacy Policy
-            </button>
-          )}
-        </div>
         </div>
       </div>
     </div>
