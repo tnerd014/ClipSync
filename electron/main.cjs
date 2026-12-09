@@ -1160,9 +1160,11 @@ function startEmbeddedLanServer() {
 
 let isSwappingWindow = false;
 let ipcRegistered = false;
+let currentIsWidgetMode = false;
 
 function createWindow(options = {}) {
   const isWidget = Boolean(options.isWidget);
+  currentIsWidgetMode = isWidget;
   const iconPath = fs.existsSync(path.join(__dirname, 'icon.ico'))
     ? path.join(__dirname, 'icon.ico')
     : path.join(__dirname, 'icon.png');
@@ -1351,9 +1353,14 @@ function createWindow(options = {}) {
     });
 
     ipcMain.on('window:set-theme-overlay', (e, opts) => {
-      if (!mainWindow || mainWindow.isDestroyed() || isWidgetMode) return;
+      if (!mainWindow || mainWindow.isDestroyed() || currentIsWidgetMode) return;
       try {
-        if (opts && typeof opts.color === 'string' && typeof opts.symbolColor === 'string') {
+        if (
+          typeof mainWindow.setTitleBarOverlay === 'function' &&
+          opts &&
+          typeof opts.color === 'string' &&
+          typeof opts.symbolColor === 'string'
+        ) {
           mainWindow.setTitleBarOverlay({
             color: opts.color,
             symbolColor: opts.symbolColor,
