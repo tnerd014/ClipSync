@@ -9,6 +9,7 @@ if (!fs.existsSync(src)) {
   process.exit(1);
 }
 
+fs.rmSync(dest, { recursive: true, force: true });
 fs.mkdirSync(dest, { recursive: true });
 fs.cpSync(src, dest, { recursive: true });
 

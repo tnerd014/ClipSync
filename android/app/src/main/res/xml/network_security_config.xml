@@ -1,14 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Release / Play Store: enforce encrypted HTTPS & WSS traffic globally -->
-    <base-config cleartextTrafficPermitted="false">
+    <!-- Allow direct local Wi-Fi / hotspot LAN sync (RFC1918 IPs cannot be scoped by domain-config);
+         the app enforces HTTPS/WSS for all non-LAN hosts and encrypts LAN payloads with AES-256-GCM. -->
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <!-- Loopback only -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-    </domain-config>
 </network-security-config>

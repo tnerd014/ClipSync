@@ -83,6 +83,9 @@ export function parseGitHubRepo(input: string): string | null {
 
 export function getConfiguredGitHubRepo(): string {
   if (IS_PLAY_STORE_BUILD) return '';
+  // Official builds lock the update repository at compile time so localStorage cannot redirect updates
+  const builtIn = parseGitHubRepo(BUILD_GITHUB_REPO);
+  if (builtIn) return builtIn;
   try {
     const saved = localStorage.getItem(STORAGE_KEY_REPO);
     if (saved) {
@@ -90,7 +93,7 @@ export function getConfiguredGitHubRepo(): string {
       if (parsed) return parsed;
     }
   } catch {}
-  return parseGitHubRepo(BUILD_GITHUB_REPO) || '';
+  return '';
 }
 
 export function setConfiguredGitHubRepo(raw: string): string | null {

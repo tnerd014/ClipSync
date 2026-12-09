@@ -7,6 +7,8 @@ export interface ClipItem {
   device: string;
   deviceType: 'desktop' | 'mobile' | 'tablet';
   category?: 'note' | 'code' | 'url' | 'number';
+  fileIds?: string[];
+  noteId?: string;
 }
 
 export interface NoteState {
@@ -17,6 +19,7 @@ export interface NoteState {
   updatedAt: number;
   updatedBy: string;
   rev?: number;
+  fileIds?: string[];
 }
 
 export interface ConnectedDevice {
@@ -50,6 +53,10 @@ export interface SharedFileOffer {
   createdAt: number;
   encrypted: boolean;
   isLocal?: boolean;
+  noteId?: string;
+  isOffline?: boolean;
+  localSourceId?: string;
+  localSourceKind?: 'electron' | 'android' | 'memory';
 }
 
 export interface FileTransferProgress {

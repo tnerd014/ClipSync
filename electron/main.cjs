@@ -4,6 +4,7 @@ const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, 
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const dgram = require('dgram');
 const fs = require('fs');
 const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
@@ -11,12 +12,21 @@ const { WebSocketServer, WebSocket } = require('ws');
 let mainWindow = null;
 let tray = null;
 let embeddedServer = null;
+let discoverySocket = null;
 let wss = null;
 let currentLanPort = 8432;
+const LAN_DISCOVERY_PORT = 8433;
+const LAN_DISCOVERY_PROBE = 'NOTEJOTTER_DISCOVER_V1';
 
 const MAX_PIN_ATTEMPTS = 5;
 const PIN_LOCKOUT_MS = 2 * 60 * 1000; // 2 minutes
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
+const MAX_RATE_LIMIT_ENTRIES = 1000;
+const MAX_WS_CONNECTIONS = 64;
+const UNAUTH_WS_TIMEOUT_MS = 15 * 1000;
+const MAX_TOMBSTONES = 500;
+const MAX_NOTE_CONTENT_LEN = 512 * 1024;
+const hostAuthToken = crypto.randomBytes(32).toString('hex');
 
 // In-memory sessions store
 const sessions = new Map();
@@ -28,11 +38,14 @@ const MAX_ACTIVE_FILE_SAVES = 4;
 const MAX_FILE_CHUNK_B64_LEN = 1024 * 1024;
 const MAX_SAVED_FILE_RECORDS = 200;
 const EXECUTABLE_EXTENSIONS = new Set([
-  '.exe', '.msi', '.bat', '.cmd', '.com', '.ps1', '.vbs', '.vbe', '.js', '.jse',
-  '.wsf', '.wsh', '.scr', '.pif', '.cpl', '.hta', '.reg', '.lnk', '.sh', '.app',
+  '.exe', '.msi', '.msix', '.appx', '.bat', '.cmd', '.com', '.ps1', '.vbs', '.vbe',
+  '.js', '.jse', '.wsf', '.wsh', '.scr', '.pif', '.cpl', '.hta', '.reg', '.lnk',
+  '.url', '.jar', '.iso', '.img', '.msc', '.chm', '.docm', '.xlsm', '.pptm',
+  '.sh', '.app', '.apk', '.dmg', '.pkg',
 ]);
 const pendingFileSaves = new Map(); // token -> { stream, targetPath, fileName, folderLabel }
 const savedFileRegistry = new Map(); // savedId -> { path, fileName, folderLabel, savedAt }
+const sharedFileRegistry = new Map(); // sharedId -> { path, name, size, mime, createdAt }
 
 function getSettingsFilePath() {
   return path.join(app.getPath('userData'), 'notejotter-settings.json');
@@ -40,6 +53,72 @@ function getSettingsFilePath() {
 
 function getSavedRegistryFilePath() {
   return path.join(app.getPath('userData'), 'notejotter-saved-files.json');
+}
+
+function getSharedRegistryFilePath() {
+  return path.join(app.getPath('userData'), 'notejotter-shared-files.json');
+}
+
+function guessMimeFromExt(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  const map = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.bmp': 'image/bmp',
+    '.avif': 'image/avif',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.mkv': 'video/x-matroska',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.ogg': 'audio/ogg',
+    '.pdf': 'application/pdf',
+    '.txt': 'text/plain',
+    '.md': 'text/markdown',
+    '.json': 'application/json',
+    '.csv': 'text/csv',
+    '.zip': 'application/zip',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function loadSharedFileRegistry() {
+  try {
+    const raw = fs.readFileSync(getSharedRegistryFilePath(), 'utf8');
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (item && typeof item.id === 'string' && typeof item.path === 'string') {
+        sharedFileRegistry.set(item.id, {
+          path: item.path,
+          name: String(item.name || path.basename(item.path)),
+          size: Number(item.size || 0),
+          mime: String(item.mime || guessMimeFromExt(item.path)),
+          createdAt: Number(item.createdAt || Date.now()),
+        });
+      }
+    }
+  } catch {}
+}
+
+function persistSharedFileRegistry() {
+  try {
+    const entries = Array.from(sharedFileRegistry.entries())
+      .sort((a, b) => (b[1].createdAt || 0) - (a[1].createdAt || 0))
+      .slice(0, MAX_SAVED_FILE_RECORDS);
+    sharedFileRegistry.clear();
+    const arr = [];
+    for (const [id, meta] of entries) {
+      sharedFileRegistry.set(id, meta);
+      arr.push({ id, ...meta });
+    }
+    fs.writeFileSync(getSharedRegistryFilePath(), JSON.stringify(arr, null, 2), 'utf8');
+  } catch {}
 }
 
 function readDesktopSettings() {
@@ -184,6 +263,62 @@ function timingSafePinEqual(provided, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
+function pruneRateLimitMap(now) {
+  if (pinRateLimits.size < MAX_RATE_LIMIT_ENTRIES) return;
+  for (const [k, v] of pinRateLimits.entries()) {
+    if (v.lockedUntil <= now && now - v.lastAttempt > RATE_LIMIT_WINDOW_MS) {
+      pinRateLimits.delete(k);
+    }
+  }
+  while (pinRateLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldest = pinRateLimits.keys().next().value;
+    if (!oldest) break;
+    pinRateLimits.delete(oldest);
+  }
+}
+
+function addBoundedTombstone(set, value) {
+  if (typeof value !== 'string' || !value) return;
+  if (set.size >= MAX_TOMBSTONES) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function sanitizeClipItem(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.content !== 'string') return null;
+  const content = raw.content.slice(0, MAX_NOTE_CONTENT_LEN);
+  if (!content.trim()) return null;
+  const deviceType = raw.deviceType === 'mobile' || raw.deviceType === 'tablet' ? raw.deviceType : 'desktop';
+  const category = ['note', 'code', 'url', 'number'].includes(raw.category) ? raw.category : 'note';
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim().slice(0, 64)
+      : `clip-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    content,
+    timestamp: Number.isFinite(Number(raw.timestamp)) ? Number(raw.timestamp) : Date.now(),
+    device: typeof raw.device === 'string' ? raw.device.slice(0, 64) : 'Device',
+    deviceType,
+    category,
+    fileIds: Array.isArray(raw.fileIds)
+      ? raw.fileIds.filter(x => typeof x === 'string' && x.trim()).slice(0, 50)
+      : undefined,
+    noteId: typeof raw.noteId === 'string' && raw.noteId.trim() ? raw.noteId.trim().slice(0, 64) : undefined,
+  };
+}
+
+function sanitizeHistoryArray(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const item of rawList) {
+    const clean = sanitizeClipItem(item);
+    if (clean) out.push(clean);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
 function checkRateLimit(ip) {
   const now = Date.now();
   const entry = pinRateLimits.get(ip);
@@ -199,6 +334,7 @@ function checkRateLimit(ip) {
 
 function recordFailedPin(ip) {
   const now = Date.now();
+  pruneRateLimitMap(now);
   const prev = pinRateLimits.get(ip);
   const failedCount = prev && now - prev.lastAttempt <= RATE_LIMIT_WINDOW_MS ? prev.failedCount + 1 : 1;
   if (failedCount >= MAX_PIN_ATTEMPTS) {
@@ -232,8 +368,14 @@ function kickDeviceById(targetDeviceId) {
     }
   }
   if (removed) {
+    const session = getOrCreateSession('DEFAULT');
+    // Rotate PIN on kick so the removed device cannot immediately reconnect with the old PIN
+    session.pin = generatePin();
+    broadcastToSession('DEFAULT', { type: 'pin:updated', pin: session.pin });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('lan:pin-updated', session.pin);
+    }
     if (pruneFilesForDevice('DEFAULT', targetDeviceId)) {
-      const session = getOrCreateSession('DEFAULT');
       broadcastToSession('DEFAULT', {
         type: 'file:sync',
         files: session.files,
@@ -392,30 +534,35 @@ const MIME_TYPES = {
 // Start embedded local HTTP + WebSocket server inside Electron
 function startEmbeddedLanServer() {
   const server = http.createServer((req, res) => {
-    // CORS headers
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(200);
-      res.end();
-      return;
-    }
-
     const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
 
     // API: Health / LAN Info (never exposes session PIN to unauthenticated callers)
     if (pathname === '/api/lan-info' || pathname === '/api/health') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         status: 'online',
         e2ee: true,
+        tls: false,
         port: currentLanPort,
-        device: 'Windows Desktop (ClipSync)',
+        device: 'Windows Desktop (NoteJotter)',
         clients: getSessionClients('DEFAULT').length,
       }));
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
       return;
     }
 
@@ -463,9 +610,26 @@ function startEmbeddedLanServer() {
   wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
   wss.on('connection', (ws, req) => {
+    if (wss.clients.size > MAX_WS_CONNECTIONS) {
+      ws.close(1013, 'Server busy');
+      return;
+    }
     let currentSessionId = 'DEFAULT';
     const remoteIp = req?.socket?.remoteAddress || 'unknown';
     const isLoopback = !req?.headers?.['x-forwarded-for'] && (remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1');
+    const originHeader = String(req?.headers?.origin || '').trim();
+    const isTrustedDesktopOrigin =
+      !originHeader ||
+      originHeader === 'null' ||
+      originHeader.startsWith('file://') ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(originHeader);
+
+    const authTimer = setTimeout(() => {
+      if (!clients.has(ws) && ws.readyState === WebSocket.OPEN) {
+        try { ws.close(4001, 'Authentication timeout'); } catch {}
+      }
+    }, UNAUTH_WS_TIMEOUT_MS);
+    ws.once('close', () => clearTimeout(authTimer));
 
     ws.on('message', (message) => {
       try {
@@ -485,7 +649,14 @@ function startEmbeddedLanServer() {
         if (msg.type === 'join') {
           currentSessionId = 'DEFAULT';
           const session = getOrCreateSession(currentSessionId);
-          const isDesktopLocal = Boolean(isLoopback && (msg.deviceType === 'desktop' || msg.isDesktop));
+          // Require loopback + trusted desktop origin + per-launch IPC host token to prevent local website hijack
+          const providedHostToken = typeof msg.hostToken === 'string' ? msg.hostToken : '';
+          const isDesktopLocal = Boolean(
+            isLoopback &&
+            isTrustedDesktopOrigin &&
+            (msg.deviceType === 'desktop' || msg.isDesktop) &&
+            timingSafePinEqual(providedHostToken, hostAuthToken)
+          );
 
           // PIN Security Verification + Brute-Force Lockout for remote devices:
           if (!isDesktopLocal && session.pin) {
@@ -711,50 +882,65 @@ function startEmbeddedLanServer() {
             kickDeviceById(msg.targetDeviceId);
           }
         } else if (msg.type === 'text:update') {
+          if (typeof msg.content !== 'string') return;
           const session = getOrCreateSession(currentSessionId);
+          const safeContent = msg.content.slice(0, MAX_NOTE_CONTENT_LEN);
 
-          const nextRev = Math.max(session.note.rev || 0, msg.rev || 0) + 1;
+          const nextRev = Math.max(session.note.rev || 0, Number(msg.rev) || 0) + 1;
           session.note.rev = nextRev;
-          session.note.content = msg.content;
+          if (typeof msg.noteId === 'string' && msg.noteId.trim()) {
+            session.note.id = msg.noteId.trim().slice(0, 64);
+          }
+          if (Array.isArray(msg.fileIds)) {
+            session.note.fileIds = msg.fileIds.filter(x => typeof x === 'string' && x.trim()).slice(0, 50);
+          }
+          session.note.content = safeContent;
           session.note.updatedAt = Date.now();
-          session.note.updatedBy = msg.deviceName || 'Connected Device';
+          session.note.updatedBy = typeof msg.deviceName === 'string' ? msg.deviceName.slice(0, 64) : 'Connected Device';
           session.note.isDefault = false;
 
           broadcastToSession(currentSessionId, {
             type: 'text:update',
-            content: msg.content,
+            noteId: session.note.id,
+            fileIds: session.note.fileIds,
+            content: safeContent,
             rev: nextRev,
             updatedAt: session.note.updatedAt,
             updatedBy: session.note.updatedBy,
-            senderDeviceId: msg.deviceId,
+            senderDeviceId: senderMeta.deviceId,
           }, ws);
 
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('lan:message', {
               type: 'text:update',
-              content: msg.content,
+              noteId: session.note.id,
+              fileIds: session.note.fileIds,
+              content: safeContent,
               rev: nextRev,
-              senderDeviceId: msg.deviceId,
-              deviceName: msg.deviceName,
+              senderDeviceId: senderMeta.deviceId,
+              deviceName: session.note.updatedBy,
             });
           }
         } else if (msg.type === 'style:update') {
           const session = getOrCreateSession(currentSessionId);
-          if (msg.color) session.note.color = msg.color;
-          if (msg.fontSize) session.note.fontSize = msg.fontSize;
+          if (typeof msg.color === 'string' && msg.color.length <= 32) session.note.color = msg.color;
+          if (msg.fontSize === 'sm' || msg.fontSize === 'base' || msg.fontSize === 'lg') {
+            session.note.fontSize = msg.fontSize;
+          }
 
           broadcastToSession(currentSessionId, {
             type: 'style:update',
-            color: msg.color,
-            fontSize: msg.fontSize,
+            color: session.note.color,
+            fontSize: session.note.fontSize,
           }, ws);
         } else if (msg.type === 'history:add') {
           const session = getOrCreateSession(currentSessionId);
-          if (msg.clip && msg.clip.content) {
-            const clean = msg.clip.content.trim();
+          const cleanClip = sanitizeClipItem(msg.clip);
+          if (cleanClip) {
+            const clean = cleanClip.content.trim();
             session.deletedContents.delete(clean);
-            session.deletedIds.delete(msg.clip.id);
-            session.history = [msg.clip, ...session.history.filter(c => c.id !== msg.clip.id && c.content.trim() !== clean)].slice(0, 50);
+            session.deletedIds.delete(cleanClip.id);
+            session.history = [cleanClip, ...session.history.filter(c => c.id !== cleanClip.id && c.content.trim() !== clean)].slice(0, 50);
             broadcastToSession(currentSessionId, {
               type: 'history:update',
               history: session.history,
@@ -768,14 +954,16 @@ function startEmbeddedLanServer() {
           }
         } else if (msg.type === 'clip:delete') {
           const session = getOrCreateSession(currentSessionId);
-          if (msg.clipId) session.deletedIds.add(msg.clipId);
-          if (msg.clipContent) session.deletedContents.add(msg.clipContent.trim());
+          const clipId = typeof msg.clipId === 'string' ? msg.clipId.trim().slice(0, 64) : '';
+          const clipContent = typeof msg.clipContent === 'string' ? msg.clipContent.trim().slice(0, MAX_NOTE_CONTENT_LEN) : '';
+          if (clipId) addBoundedTombstone(session.deletedIds, clipId);
+          if (clipContent) addBoundedTombstone(session.deletedContents, clipContent);
           for (const c of session.history) {
-            if (c.id === msg.clipId) {
-              session.deletedContents.add(c.content.trim());
+            if (clipId && c.id === clipId && typeof c.content === 'string') {
+              addBoundedTombstone(session.deletedContents, c.content.trim());
             }
           }
-          session.history = session.history.filter(c => c.id !== msg.clipId && (!msg.clipContent || c.content.trim() !== msg.clipContent.trim()));
+          session.history = session.history.filter(c => c.id !== clipId && (!clipContent || c.content.trim() !== clipContent));
           broadcastToSession(currentSessionId, {
             type: 'history:update',
             history: session.history,
@@ -788,7 +976,7 @@ function startEmbeddedLanServer() {
           }
         } else if (msg.type === 'history:update' || msg.type === 'clip:clear_history') {
           const session = getOrCreateSession(currentSessionId);
-          const nextHistory = Array.isArray(msg.history) ? msg.history : [];
+          const nextHistory = msg.type === 'clip:clear_history' ? [] : sanitizeHistoryArray(msg.history);
           if (nextHistory.length === 0) {
             session.lastClearedAt = Date.now();
             session.deletedIds.clear();
@@ -819,10 +1007,11 @@ function startEmbeddedLanServer() {
             mime: typeof rawFile.mime === 'string' ? rawFile.mime.slice(0, 128) : 'application/octet-stream',
             senderDeviceId: senderMeta.deviceId,
             senderDeviceName: senderMeta.deviceName || 'Device',
-            createdAt: Date.now(),
+            createdAt: Number.isFinite(Number(rawFile.createdAt)) ? Number(rawFile.createdAt) : Date.now(),
             encrypted: Boolean(rawFile.encrypted),
+            noteId: typeof rawFile.noteId === 'string' ? rawFile.noteId.trim().slice(0, 64) : undefined,
           };
-          session.files = [offer, ...(session.files || []).filter(f => f.id !== cleanId)].slice(0, 12);
+          session.files = [offer, ...(session.files || []).filter(f => f.id !== cleanId)].slice(0, 50);
           broadcastToSession(currentSessionId, {
             type: 'file:sync',
             files: session.files,
@@ -983,6 +1172,7 @@ function createWindow(options = {}) {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
       webSecurity: true,
     },
   };
@@ -1130,9 +1320,6 @@ function createWindow(options = {}) {
       }
     };
 
-    ipcMain.on('window:toggle-widget-mode', (e, isWidgetFlag) => {
-      handleToggleWidget(isWidgetFlag);
-    });
     ipcMain.handle('window:toggle-widget-mode', (e, isWidgetFlag) => {
       return handleToggleWidget(isWidgetFlag);
     });
@@ -1175,6 +1362,7 @@ function createWindow(options = {}) {
         allIps: all.map(c => ({ name: c.name, ip: c.ip })),
         port: currentLanPort,
         pin: defaultSession.pin,
+        hostToken: hostAuthToken,
         clients: getSessionClients('DEFAULT').length,
       };
     });
@@ -1300,11 +1488,17 @@ function createWindow(options = {}) {
           if (ok) {
             resolve(true);
           } else {
-            entry.stream.once('drain', () => resolve(true));
-            entry.stream.once('error', () => {
+            const onDrain = () => {
+              entry.stream.removeListener('error', onError);
+              resolve(true);
+            };
+            const onError = () => {
+              entry.stream.removeListener('drain', onDrain);
               abortDesktopFileSave(token);
               resolve(false);
-            });
+            };
+            entry.stream.once('drain', onDrain);
+            entry.stream.once('error', onError);
           }
         } catch {
           abortDesktopFileSave(token);
@@ -1326,6 +1520,12 @@ function createWindow(options = {}) {
           resolve({ ok: false });
         });
         entry.stream.end(() => {
+          // Apply Windows Mark-of-the-Web (ZoneId=3) to files received from remote peers
+          if (process.platform === 'win32') {
+            try {
+              fs.writeFileSync(`${entry.targetPath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n', 'utf8');
+            } catch {}
+          }
           const savedId = crypto.randomUUID();
           savedFileRegistry.set(savedId, {
             path: entry.targetPath,
@@ -1392,13 +1592,119 @@ function createWindow(options = {}) {
       return { ok: true };
     });
 
+    // Persistent outgoing shared-file picker & on-demand disk chunk reader (zero duplicate storage)
+    ipcMain.handle('files:pick-share-files', async () => {
+      const result = await dialog.showOpenDialog(mainWindow || undefined, {
+        title: 'Attach Files',
+        properties: ['openFile', 'multiSelections'],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return [];
+      }
+      const picked = [];
+      for (const fp of result.filePaths.slice(0, 12)) {
+        try {
+          const stat = fs.statSync(fp);
+          if (!stat.isFile()) continue;
+          const sharedId = crypto.randomUUID();
+          const meta = {
+            path: fp,
+            name: path.basename(fp),
+            size: stat.size,
+            mime: guessMimeFromExt(fp),
+            createdAt: Date.now(),
+          };
+          sharedFileRegistry.set(sharedId, meta);
+          picked.push({
+            sharedId,
+            name: meta.name,
+            size: meta.size,
+            mime: meta.mime,
+            createdAt: meta.createdAt,
+          });
+        } catch {}
+      }
+      if (picked.length > 0) {
+        persistSharedFileRegistry();
+      }
+      return picked;
+    });
+
+    ipcMain.handle('files:list-shared', () => {
+      const list = [];
+      for (const [sharedId, meta] of sharedFileRegistry.entries()) {
+        let exists = false;
+        let size = meta.size;
+        try {
+          const stat = fs.statSync(meta.path);
+          if (stat.isFile()) {
+            exists = true;
+            size = stat.size;
+          }
+        } catch {}
+        list.push({
+          sharedId,
+          name: meta.name,
+          size,
+          mime: meta.mime,
+          createdAt: meta.createdAt,
+          exists,
+        });
+      }
+      return list;
+    });
+
+    ipcMain.handle('files:read-shared-chunk', (e, sharedId, offset, length) => {
+      if (typeof sharedId !== 'string') return { ok: false, reason: 'Invalid file ID' };
+      const meta = sharedFileRegistry.get(sharedId);
+      if (!meta) return { ok: false, missing: true, reason: 'File no longer registered' };
+      const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+      const safeLen = Math.max(1, Math.min(256 * 1024, Math.floor(Number(length) || 65536)));
+      let fd = null;
+      try {
+        fd = fs.openSync(meta.path, 'r');
+        const buf = Buffer.allocUnsafe(safeLen);
+        const bytesRead = fs.readSync(fd, buf, 0, safeLen, safeOffset);
+        return {
+          ok: true,
+          bytesRead,
+          base64: bytesRead > 0 ? buf.subarray(0, bytesRead).toString('base64') : '',
+        };
+      } catch {
+        return { ok: false, missing: true, reason: 'File was moved or deleted on PC' };
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+      }
+    });
+
+    ipcMain.handle('files:open-shared', async (e, sharedId) => {
+      if (typeof sharedId !== 'string') return { ok: false, reason: 'File reference missing' };
+      const meta = sharedFileRegistry.get(sharedId);
+      if (!meta || !fs.existsSync(meta.path)) {
+        return { ok: false, missing: true, reason: 'File was moved or deleted' };
+      }
+      const ext = path.extname(meta.path).toLowerCase();
+      if (EXECUTABLE_EXTENSIONS.has(ext)) {
+        shell.showItemInFolder(meta.path);
+        return { ok: true, revealedOnly: true };
+      }
+      const errMsg = await shell.openPath(meta.path);
+      return errMsg ? { ok: false, reason: errMsg } : { ok: true };
+    });
+
+    ipcMain.handle('files:remove-shared', (e, sharedId) => {
+      if (typeof sharedId !== 'string') return false;
+      const deleted = sharedFileRegistry.delete(sharedId);
+      if (deleted) persistSharedFileRegistry();
+      return deleted;
+    });
+
     // Broadcast to all connected Android devices
     ipcMain.on('lan:broadcast', (e, payload) => {
-      const currentSessionId = (payload.sessionId || 'DEFAULT').trim().toUpperCase();
-      broadcastToSession(currentSessionId, payload);
-      if (currentSessionId !== 'DEFAULT') {
-        broadcastToSession('DEFAULT', payload);
-      }
+      if (!payload || typeof payload !== 'object') return;
+      broadcastToSession('DEFAULT', payload);
     });
   }
 }
@@ -1436,6 +1742,37 @@ function createTray() {
   }
 }
 
+// Lightweight UDP responder so Android NoteJotter can auto-discover this PC on the same Wi-Fi
+// Never broadcasts PINs or E2EE keys—only hostname, LAN IP, and port.
+function startLanDiscoveryResponder() {
+  try {
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    sock.on('error', (err) => {
+      console.warn('[NoteJotter] LAN discovery socket warning:', err.message);
+      try { sock.close(); } catch {}
+      if (discoverySocket === sock) discoverySocket = null;
+    });
+    sock.on('message', (msg, rinfo) => {
+      try {
+        if (msg.toString('utf8').trim() !== LAN_DISCOVERY_PROBE) return;
+        const reply = Buffer.from(JSON.stringify({
+          app: 'NoteJotter',
+          name: (os.hostname() || 'Windows PC').slice(0, 48),
+          ip: getLocalIpAddress(),
+          port: currentLanPort,
+        }), 'utf8');
+        sock.send(reply, rinfo.port, rinfo.address);
+      } catch {}
+    });
+    sock.bind(LAN_DISCOVERY_PORT, '0.0.0.0', () => {
+      try { sock.setBroadcast(true); } catch {}
+    });
+    discoverySocket = sock;
+  } catch (err) {
+    console.warn('[NoteJotter] LAN discovery unavailable:', err.message);
+  }
+}
+
 // Single instance lock (prevent multiple background instances)
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -1451,7 +1788,9 @@ if (!gotTheLock) {
 
   app.whenReady().then(() => {
     loadSavedFileRegistry();
+    loadSharedFileRegistry();
     startEmbeddedLanServer();
+    startLanDiscoveryResponder();
     createWindow();
     createTray();
 
@@ -1481,6 +1820,10 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  if (discoverySocket) {
+    try { discoverySocket.close(); } catch {}
+    discoverySocket = null;
+  }
   for (const token of Array.from(pendingFileSaves.keys())) {
     abortDesktopFileSave(token);
   }

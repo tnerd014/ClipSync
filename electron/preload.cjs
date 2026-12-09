@@ -55,5 +55,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openSavedFile: (savedId) => ipcRenderer.invoke('files:open-saved', savedId),
   revealSavedFile: (savedId) => ipcRenderer.invoke('files:reveal-saved', savedId),
   checkSavedFile: (savedId) => ipcRenderer.invoke('files:check-saved', savedId),
+  pickShareFiles: () => ipcRenderer.invoke('files:pick-share-files'),
+  listSharedFiles: () => ipcRenderer.invoke('files:list-shared'),
+  readSharedFileChunk: (sharedId, offset, length) =>
+    ipcRenderer.invoke('files:read-shared-chunk', sharedId, offset, length),
+  openSharedFile: (sharedId) => ipcRenderer.invoke('files:open-shared', sharedId),
+  removeSharedFile: (sharedId) => ipcRenderer.invoke('files:remove-shared', sharedId),
 });
 

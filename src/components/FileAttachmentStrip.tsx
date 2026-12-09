@@ -13,6 +13,7 @@ import {
   Music,
   Play,
   RotateCcw,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { FileTransferProgress, SavedFileRecord, SharedFileOffer } from '../types';
@@ -83,6 +84,7 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
         const isActive = tx && (tx.status === 'connecting' || tx.status === 'transferring');
         const isSentDone = Boolean(file.isLocal && tx?.status === 'done');
         const isSaved = Boolean(!file.isLocal && (saved || tx?.status === 'done'));
+        const isOffline = Boolean(!file.isLocal && !isSaved && file.isOffline);
         const isError = Boolean(!isSaved && tx?.status === 'error');
         const speedLabel = tx?.speedBps ? formatSpeed(tx.speedBps) : '';
         const previewKind = inferPreviewKind(file.mime, safeName);
@@ -148,7 +150,9 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
                           ? 'Sharing · tap to view'
                           : isSaved
                             ? `Saved · ${saved?.locationLabel || 'Downloads'}`
-                            : file.senderDeviceName || 'Paired device'}
+                            : isOffline
+                              ? `${file.senderDeviceName || 'Paired device'} · offline`
+                              : file.senderDeviceName || 'Paired device'}
                     </span>
                   </div>
                 </div>
@@ -192,11 +196,27 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
                   >
                     {previewKind === 'video' || previewKind === 'audio' ? (
                       <Play className="w-2.5 h-2.5 stroke-[2.4] fill-current" />
-                    ) : (
+                    ) : isOffline ? (
+                  <span
+                    title="Connect both devices to download directly"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/[0.06] text-[10px] font-medium text-[#6e3b26]/75"
+                  >
+                    <WifiOff className="w-2.5 h-2.5" />
+                    <span>Offline</span>
+                  </span>
+                ) : (
                       <Eye className="w-2.5 h-2.5 stroke-[2.3]" />
                     )}
                     <span>Open</span>
                   </button>
+                ) : isOffline ? (
+                  <span
+                    title="Connect both devices to download directly"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/[0.06] text-[10px] font-medium text-[#6e3b26]/75"
+                  >
+                    <WifiOff className="w-2.5 h-2.5" />
+                    <span>Offline</span>
+                  </span>
                 ) : (
                   <button
                     type="button"
@@ -213,7 +233,15 @@ export const FileAttachmentStrip: React.FC<FileAttachmentStripProps> = ({
                         <RotateCcw className="w-2.5 h-2.5 stroke-[2.2]" />
                         <span>Retry</span>
                       </>
-                    ) : (
+                    ) : isOffline ? (
+                  <span
+                    title="Connect both devices to download directly"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/[0.06] text-[10px] font-medium text-[#6e3b26]/75"
+                  >
+                    <WifiOff className="w-2.5 h-2.5" />
+                    <span>Offline</span>
+                  </span>
+                ) : (
                       <>
                         <Download className="w-2.5 h-2.5 stroke-[2.2]" />
                         <span>Download</span>

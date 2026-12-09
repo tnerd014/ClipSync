@@ -25,6 +25,7 @@ import {
 import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
+import { FilesHistoryList } from '../components/FilesHistoryList';
 
 interface WindowsAppProps {
   note: NoteState;
@@ -42,7 +43,7 @@ interface WindowsAppProps {
   onColorChange?: (color: any) => void;
   onFontSizeChange?: (size: any) => void;
   onSaveToHistory: (content: string) => void;
-  onRestoreClip: (content: string) => void;
+  onRestoreClip: (clip: ClipItem | string) => void;
   onDeleteClip: (id: string) => void;
   onClearHistory: () => void;
   onBuzzDevices: () => void;
@@ -50,9 +51,11 @@ interface WindowsAppProps {
   onOpenLanModal: () => void;
   onOpenTroubleshoot?: () => void;
   sharedFiles?: SharedFileOffer[];
+  allFiles?: SharedFileOffer[];
   fileTransfers?: Record<string, FileTransferProgress>;
   savedFiles?: Record<string, SavedFileRecord>;
   onAttachFiles?: (files: FileList | File[]) => void;
+  onPickNativeFiles?: () => void;
   onDownloadFile?: (file: SharedFileOffer) => void;
   onOpenFile?: (file: SharedFileOffer) => void;
   onRemoveFile?: (fileId: string) => void;
@@ -78,9 +81,11 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   onOpenLanModal,
   onOpenTroubleshoot,
   sharedFiles = [],
+  allFiles = [],
   fileTransfers = {},
   savedFiles = {},
   onAttachFiles,
+  onPickNativeFiles,
   onDownloadFile,
   onOpenFile,
   onRemoveFile,
@@ -90,6 +95,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   const [copied, setCopied] = useState(false);
   const [pasted, setPasted] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [historyTab, setHistoryTab] = useState<'notes' | 'files'>('notes');
   const [historySearch, setHistorySearch] = useState('');
   const [historyIndex, setHistoryIndex] = useState<number>(-1);
   const [currentTime, setCurrentTime] = useState(new Date());
@@ -184,7 +190,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
     if (history.length === 0) return;
     const nextIdx = Math.min(historyIndex + 1, history.length - 1);
     setHistoryIndex(nextIdx);
-    onRestoreClip(history[nextIdx].content);
+    onRestoreClip(history[nextIdx]);
   };
 
   const handleNextNote = () => {
@@ -195,7 +201,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
     }
     const prevIdx = historyIndex - 1;
     setHistoryIndex(prevIdx);
-    onRestoreClip(history[prevIdx].content);
+    onRestoreClip(history[prevIdx]);
   };
 
   const handleRequestClearNote = () => {
@@ -630,7 +636,13 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
           {onAttachFiles && (
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                if (onPickNativeFiles) {
+                  onPickNativeFiles();
+                } else {
+                  fileInputRef.current?.click();
+                }
+              }}
               title="Attach file (direct P2P)"
               className="relative w-7 h-7 flex items-center justify-center rounded-full text-[#6e3b26] hover:bg-black/[0.06] active:scale-90 transition-all cursor-pointer"
             >
@@ -664,22 +676,38 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             className="w-[265px] max-w-[85vw] h-full flex flex-col bg-gradient-to-b from-[#452315] via-[#34180c] to-[#240f06] border-l border-black/40 shadow-2xl p-3.5 text-[#faf3e0] space-y-3 animate-in slide-in-from-right duration-200"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Sidebar Header: Title + SwiftUI Pill Actions */}
-            <div className="flex items-center justify-between pt-0.5">
-              <div className="flex items-center gap-1.5">
-                <span className="text-xs font-semibold text-[#faf3e0]/95 tracking-tight">
-                  History
-                </span>
-                <span className="px-2 py-0.5 bg-black/25 rounded-full text-[10px] font-medium text-[#faf3e0]/80">
-                  {history.length}
-                </span>
+            {/* Sidebar Header: Notes / Files Tabs + Pill Actions */}
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              <div className="flex items-center bg-black/30 rounded-full p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setHistoryTab('notes')}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                    historyTab === 'notes'
+                      ? 'bg-[#faf3e0] text-[#34180c]'
+                      : 'text-[#faf3e0]/75 hover:text-[#faf3e0]'
+                  }`}
+                >
+                  Notes {history.length > 0 ? `(${history.length})` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryTab('files')}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-all cursor-pointer ${
+                    historyTab === 'files'
+                      ? 'bg-[#faf3e0] text-[#34180c]'
+                      : 'text-[#faf3e0]/75 hover:text-[#faf3e0]'
+                  }`}
+                >
+                  Files {allFiles.length > 0 ? `(${allFiles.length})` : ''}
+                </button>
               </div>
-              <div className="flex items-center gap-1.5">
-                {history.length > 0 && (
+              <div className="flex items-center gap-1">
+                {historyTab === 'notes' && history.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setIsClearModalOpen(true)}
-                    className="px-2.5 py-1 rounded-full bg-red-500/20 hover:bg-red-500/30 active:scale-95 text-[11px] font-medium text-red-300 transition-all cursor-pointer"
+                    className="px-2 py-1 rounded-full bg-red-500/20 hover:bg-red-500/30 active:scale-95 text-[10px] font-medium text-red-300 transition-all cursor-pointer"
                   >
                     Clear
                   </button>
@@ -687,7 +715,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                 <button
                   type="button"
                   onClick={() => setIsHistoryOpen(false)}
-                  className="px-2.5 py-1 rounded-full bg-black/25 hover:bg-white/10 active:scale-95 text-[11px] font-medium text-[#faf3e0]/90 transition-all cursor-pointer"
+                  className="px-2 py-1 rounded-full bg-black/25 hover:bg-white/10 active:scale-95 text-[10px] font-medium text-[#faf3e0]/90 transition-all cursor-pointer"
                 >
                   Close
                 </button>
@@ -695,22 +723,33 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             </div>
 
             {/* SwiftUI Search Bar */}
-            {history.length > 1 && (
+            {(historyTab === 'notes' ? history.length > 1 : allFiles.length > 1) && (
               <div className="relative">
                 <Search className="w-3 h-3 text-[#faf3e0]/50 absolute left-2.5 top-2" />
                 <input
                   type="text"
                   value={historySearch}
                   onChange={(e) => setHistorySearch(e.target.value)}
-                  placeholder="Search notes..."
+                  placeholder={historyTab === 'notes' ? 'Search notes...' : 'Search files...'}
                   className="w-full bg-black/25 rounded-xl pl-7 pr-2.5 py-1 text-xs text-[#faf3e0] placeholder:text-[#faf3e0]/45 outline-none focus:bg-black/35 transition-colors"
                 />
               </div>
             )}
 
-            {/* SwiftUI Grouped Note Cards */}
+            {/* Notes or Files List */}
             <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
-              {filteredHistory.length === 0 ? (
+              {historyTab === 'files' ? (
+                <FilesHistoryList
+                  files={allFiles}
+                  transfers={fileTransfers}
+                  savedFiles={savedFiles}
+                  search={historySearch}
+                  onDownload={(file) => onDownloadFile?.(file)}
+                  onOpenFile={onOpenFile}
+                  onRemove={(fileId) => onRemoveFile?.(fileId)}
+                  onCancelTransfer={(txId) => onCancelTransfer?.(txId)}
+                />
+              ) : filteredHistory.length === 0 ? (
                 <div className="h-32 flex items-center justify-center text-xs text-[#faf3e0]/50">
                   No saved notes
                 </div>
@@ -719,14 +758,20 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                   <div
                     key={item.id}
                     onClick={() => {
-                      onRestoreClip(item.content);
+                      onRestoreClip(item);
                       setIsHistoryOpen(false);
                     }}
                     className="p-2.5 bg-black/25 hover:bg-black/35 active:scale-[0.99] rounded-xl cursor-pointer transition-all flex flex-col gap-1"
                   >
                     <div className="flex items-center justify-between text-[10px] text-[#faf3e0]/60">
-                      <span className="text-[#faf3e0]/85 font-medium truncate max-w-[120px]">{item.device}</span>
-                      <div className="flex items-center gap-2">
+                      <span className="text-[#faf3e0]/85 font-medium truncate max-w-[110px]">{item.device}</span>
+                      <div className="flex items-center gap-1.5">
+                        {item.fileIds && item.fileIds.length > 0 && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-white/10 text-[9px] text-[#f7d89c]">
+                            <Paperclip className="w-2.5 h-2.5" />
+                            <span>{item.fileIds.length}</span>
+                          </span>
+                        )}
                         <span>{new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                         <button
                           onClick={(e) => {

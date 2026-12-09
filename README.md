@@ -107,7 +107,7 @@ Permissions Explained
 - **Does your app collect or share any of the required user data types?**
   - **Answer:** **No** *(if your server only relays encrypted session payloads ephemerally in memory and stores nothing permanently — Google Play treats data processed strictly ephemerally in memory and encrypted end-to-end as not collected, and no data is shared with third parties).*
   - *(Note: Confirm under Play Console's "Data collection" definitions at submission time — if asked about optional transit data for hosted sync: select **Messages / Other user-generated content**, processed **ephemerally**, **encrypted in transit**, **not shared**, **optional** for app functionality.)*
-- **Is all of the user data collected/transmitted by your app encrypted in transit?** **Yes** *(Release Android build enforces HTTPS / WSS with cleartext traffic blocked, plus optional client-side AES-256-GCM E2EE).*
+- **Is all of the user data collected/transmitted by your app encrypted in transit?** **Yes** *(All internet connections enforce HTTPS/WSS; local Wi-Fi LAN connections are strictly limited to private RFC1918/hotspot IPs and encrypted client-side with AES-256-GCM E2EE + WebRTC DTLS).*
 - **Do you provide a way for users to request data deletion?** Notes and keys are stored only on the user's device (cloud backups disabled) and can be cleared inside the app or by uninstalling.
 - **Third-party SDKs / Ads / Analytics:** None.
 - **Independent security review:** Not applicable (unless completed separately).

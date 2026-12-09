@@ -15,6 +15,8 @@ interface ClipItem {
   device: string;
   deviceType: 'desktop' | 'mobile' | 'tablet';
   category?: 'note' | 'code' | 'url' | 'number';
+  fileIds?: string[];
+  noteId?: string;
 }
 
 interface NoteState {
@@ -25,6 +27,7 @@ interface NoteState {
   updatedAt: number;
   updatedBy: string;
   rev?: number;
+  fileIds?: string[];
 }
 
 interface ClientMeta {
@@ -46,6 +49,7 @@ interface SharedFileMeta {
   senderDeviceName: string;
   createdAt: number;
   encrypted: boolean;
+  noteId?: string;
 }
 
 interface SessionData {
@@ -70,6 +74,55 @@ const MAX_PIN_ATTEMPTS = 5;
 const PIN_LOCKOUT_MS = 2 * 60 * 1000; // 2 minutes
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const MAX_SESSIONS = 1000;
+const MAX_WS_CONNECTIONS = 2000;
+const UNAUTH_WS_TIMEOUT_MS = 15 * 1000;
+const MAX_TOMBSTONES = 500;
+const MAX_NOTE_CONTENT_LEN = 512 * 1024;
+
+function addBoundedTombstone(set: Set<string>, value: string) {
+  if (!value) return;
+  if (set.size >= MAX_TOMBSTONES) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function sanitizeClipItem(raw: any): ClipItem | null {
+  if (!raw || typeof raw !== 'object' || typeof raw.content !== 'string') return null;
+  const content = raw.content.slice(0, MAX_NOTE_CONTENT_LEN);
+  if (!content.trim()) return null;
+  const deviceType: ClipItem['deviceType'] =
+    raw.deviceType === 'mobile' || raw.deviceType === 'tablet' ? raw.deviceType : 'desktop';
+  const category: ClipItem['category'] =
+    raw.category === 'code' || raw.category === 'url' || raw.category === 'number' ? raw.category : 'note';
+  return {
+    id:
+      typeof raw.id === 'string' && raw.id.trim()
+        ? raw.id.trim().slice(0, 64)
+        : `clip-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    content,
+    timestamp: Number.isFinite(Number(raw.timestamp)) ? Number(raw.timestamp) : Date.now(),
+    device: typeof raw.device === 'string' ? raw.device.slice(0, 64) : 'Device',
+    deviceType,
+    fileIds: Array.isArray(raw.fileIds)
+      ? raw.fileIds.filter((x: unknown) => typeof x === 'string' && x.trim()).slice(0, 50)
+      : undefined,
+    noteId: typeof raw.noteId === 'string' && raw.noteId.trim() ? raw.noteId.trim().slice(0, 64) : undefined,
+    category,
+  };
+}
+
+function sanitizeHistoryArray(rawList: unknown): ClipItem[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: ClipItem[] = [];
+  for (const item of rawList) {
+    const clean = sanitizeClipItem(item);
+    if (clean) out.push(clean);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
 
 function normalizeSessionId(raw: unknown): string {
   if (typeof raw !== 'string') return 'DEFAULT';
@@ -429,9 +482,20 @@ async function startServer() {
 
   // WebSocket connections
   wss.on('connection', (ws, req) => {
+    if (wss.clients.size > MAX_WS_CONNECTIONS) {
+      ws.close(1013, 'Server busy');
+      return;
+    }
     let currentSessionId = 'DEFAULT';
     const isLoopback = isStrictLoopback(req);
     const clientIp = getRateLimitKey(req);
+
+    const authTimer = setTimeout(() => {
+      if (!clients.has(ws) && ws.readyState === WebSocket.OPEN) {
+        try { ws.close(4001, 'Authentication timeout'); } catch {}
+      }
+    }, UNAUTH_WS_TIMEOUT_MS);
+    ws.once('close', () => clearTimeout(authTimer));
 
     ws.on('message', (data) => {
       try {
@@ -598,10 +662,10 @@ async function startServer() {
           if (Array.isArray(msg.history) && msg.history.length > 0) {
             const combined = [...session.history];
             const prevLen = combined.length;
-            for (const incomingClip of msg.history) {
-              if (!incomingClip || !incomingClip.content) continue;
+            for (const rawIncomingClip of msg.history) {
+              const incomingClip = sanitizeClipItem(rawIncomingClip);
+              if (!incomingClip) continue;
               const cleanContent = incomingClip.content.trim();
-              if (!cleanContent) continue;
 
               if (session.lastClearedAt && (incomingClip.timestamp || 0) <= session.lastClearedAt) continue;
               if (session.deletedIds.has(incomingClip.id) || session.deletedContents.has(cleanContent)) continue;
@@ -695,6 +759,7 @@ async function startServer() {
           if (!senderMeta.isHost) return;
           const targetId = typeof msg.targetDeviceId === 'string' ? msg.targetDeviceId : '';
           if (!targetId || targetId === senderMeta.deviceId) return;
+          let kickedAny = false;
           for (const [clientWs, meta] of clients.entries()) {
             if (meta.sessionId === currentSessionId && meta.deviceId === targetId) {
               try {
@@ -707,7 +772,17 @@ async function startServer() {
                 clientWs.close(4003, 'Disconnected by host');
               } catch {}
               clients.delete(clientWs);
+              kickedAny = true;
             }
+          }
+          if (kickedAny) {
+            const session = getOrCreateSession(currentSessionId);
+            // Rotate PIN on kick so the removed device cannot immediately reconnect
+            session.pin = generatePin();
+            broadcastToSession(currentSessionId, {
+              type: 'pin:updated',
+              pin: session.pin,
+            });
           }
           if (pruneFilesForDevice(currentSessionId, targetId)) {
             const session = getOrCreateSession(currentSessionId);
@@ -722,31 +797,43 @@ async function startServer() {
             event: 'kicked',
           });
         } else if (msg.type === 'text:update') {
+          if (typeof msg.content !== 'string') return;
           const session = getOrCreateSession(currentSessionId);
+          const safeContent = msg.content.slice(0, MAX_NOTE_CONTENT_LEN);
 
-          const nextRev = Math.max(session.note.rev || 0, msg.rev || 0) + 1;
+          const nextRev = Math.max(session.note.rev || 0, Number(msg.rev) || 0) + 1;
           session.note.rev = nextRev;
-          session.note.content = msg.content;
+          if (typeof msg.noteId === 'string' && msg.noteId.trim()) {
+            session.note.id = msg.noteId.trim().slice(0, 64);
+          }
+          if (Array.isArray(msg.fileIds)) {
+            session.note.fileIds = msg.fileIds.filter((x: unknown) => typeof x === 'string' && x.trim()).slice(0, 50);
+          }
+          session.note.content = safeContent;
           session.note.updatedAt = Date.now();
-          session.note.updatedBy = msg.deviceName || 'Connected Device';
+          session.note.updatedBy = typeof msg.deviceName === 'string' ? msg.deviceName.slice(0, 64) : 'Connected Device';
           session.note.isDefault = false;
 
           broadcastToSession(
             currentSessionId,
             {
               type: 'text:update',
-              content: msg.content,
+              noteId: session.note.id,
+              fileIds: session.note.fileIds,
+              content: safeContent,
               rev: nextRev,
               updatedAt: session.note.updatedAt,
               updatedBy: session.note.updatedBy,
-              senderDeviceId: msg.deviceId,
+              senderDeviceId: senderMeta.deviceId,
             },
             ws
           );
         } else if (msg.type === 'style:update') {
           const session = getOrCreateSession(currentSessionId);
-          if (msg.color) session.note.color = msg.color;
-          if (msg.fontSize) session.note.fontSize = msg.fontSize;
+          if (typeof msg.color === 'string' && msg.color.length <= 32) session.note.color = msg.color;
+          if (msg.fontSize === 'sm' || msg.fontSize === 'base' || msg.fontSize === 'lg') {
+            session.note.fontSize = msg.fontSize;
+          }
           session.note.updatedAt = Date.now();
 
           broadcastToSession(currentSessionId, {
@@ -757,11 +844,12 @@ async function startServer() {
           });
         } else if (msg.type === 'history:add') {
           const session = getOrCreateSession(currentSessionId);
-          if (msg.clip && msg.clip.content) {
-            const clean = msg.clip.content.trim();
+          const cleanClip = sanitizeClipItem(msg.clip);
+          if (cleanClip) {
+            const clean = cleanClip.content.trim();
             session.deletedContents.delete(clean);
-            session.deletedIds.delete(msg.clip.id);
-            session.history = [msg.clip, ...session.history.filter((c) => c.id !== msg.clip.id && c.content.trim() !== clean)].slice(0, 50);
+            session.deletedIds.delete(cleanClip.id);
+            session.history = [cleanClip, ...session.history.filter((c) => c.id !== cleanClip.id && c.content.trim() !== clean)].slice(0, 50);
             broadcastToSession(currentSessionId, {
               type: 'history:update',
               history: session.history,
@@ -769,15 +857,15 @@ async function startServer() {
           }
         } else if (msg.type === 'clip:save') {
           const session = getOrCreateSession(currentSessionId);
-          const text = msg.content || '';
+          const text = typeof msg.content === 'string' ? msg.content.slice(0, MAX_NOTE_CONTENT_LEN) : '';
           if (!text.trim()) return;
 
           const clip: ClipItem = {
             id: 'clip-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
             content: text,
             timestamp: Date.now(),
-            device: msg.deviceName || 'Device',
-            deviceType: msg.deviceType || 'desktop',
+            device: typeof msg.deviceName === 'string' ? msg.deviceName.slice(0, 64) : 'Device',
+            deviceType: msg.deviceType === 'mobile' || msg.deviceType === 'tablet' ? msg.deviceType : 'desktop',
             category: 'note',
           };
           session.history.unshift(clip);
@@ -790,14 +878,16 @@ async function startServer() {
           });
         } else if (msg.type === 'clip:delete') {
           const session = getOrCreateSession(currentSessionId);
-          if (msg.clipId) session.deletedIds.add(msg.clipId);
-          if (msg.clipContent) session.deletedContents.add(msg.clipContent.trim());
+          const clipId = typeof msg.clipId === 'string' ? msg.clipId.trim().slice(0, 64) : '';
+          const clipContent = typeof msg.clipContent === 'string' ? msg.clipContent.trim().slice(0, MAX_NOTE_CONTENT_LEN) : '';
+          if (clipId) addBoundedTombstone(session.deletedIds, clipId);
+          if (clipContent) addBoundedTombstone(session.deletedContents, clipContent);
           for (const c of session.history) {
-            if (c.id === msg.clipId) {
-              session.deletedContents.add(c.content.trim());
+            if (clipId && c.id === clipId && typeof c.content === 'string') {
+              addBoundedTombstone(session.deletedContents, c.content.trim());
             }
           }
-          session.history = session.history.filter((c) => c.id !== msg.clipId && (!msg.clipContent || c.content.trim() !== msg.clipContent.trim()));
+          session.history = session.history.filter((c) => c.id !== clipId && (!clipContent || c.content.trim() !== clipContent));
 
           broadcastToSession(currentSessionId, {
             type: 'history:update',
@@ -805,7 +895,7 @@ async function startServer() {
           });
         } else if (msg.type === 'history:update' || msg.type === 'clip:clear_history') {
           const session = getOrCreateSession(currentSessionId);
-          const nextHistory = Array.isArray(msg.history) ? msg.history : [];
+          const nextHistory = msg.type === 'clip:clear_history' ? [] : sanitizeHistoryArray(msg.history);
           if (nextHistory.length === 0) {
             session.lastClearedAt = Date.now();
             session.deletedIds.clear();
@@ -843,10 +933,11 @@ async function startServer() {
             mime: typeof rawFile.mime === 'string' ? rawFile.mime.slice(0, 128) : 'application/octet-stream',
             senderDeviceId: senderMeta.deviceId,
             senderDeviceName: senderMeta.deviceName || 'Device',
-            createdAt: Date.now(),
+            createdAt: Number.isFinite(Number(rawFile.createdAt)) ? Number(rawFile.createdAt) : Date.now(),
             encrypted: Boolean(rawFile.encrypted),
+            noteId: typeof rawFile.noteId === 'string' ? rawFile.noteId.trim().slice(0, 64) : undefined,
           };
-          session.files = [offer, ...session.files.filter((f) => f.id !== cleanId)].slice(0, 12);
+          session.files = [offer, ...session.files.filter((f) => f.id !== cleanId)].slice(0, 50);
           broadcastToSession(currentSessionId, {
             type: 'file:sync',
             files: session.files,

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ========================================================
@@ -129,14 +129,32 @@ jobs:
         run: chmod +x android/gradlew
 
       - name: Build Android APK with Gradle
-        run: |
-          cd android
-          ./gradlew assembleDebug --stacktrace
-
-      - name: Copy & Rename APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_APP_ID: ${{ vars.ANDROID_APP_ID }}
         run: |
           mkdir -p release-apk
-          cp android/app/build/outputs/apk/debug/*.apk release-apk/NoteJotter-Android.apk
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/notejotter-apk-keystore.jks"
+            trap 'rm -f "$KEYSTORE_FILE"' EXIT
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export ANDROID_VERSION_NAME="$(node -p "require('./electron/package.json').version")"
+            export ANDROID_VERSION_CODE="${GITHUB_RUN_NUMBER}"
+            cd android
+            ./gradlew assembleRelease --stacktrace
+            cd ..
+            cp android/app/build/outputs/apk/release/*.apk release-apk/NoteJotter-Android.apk
+          else
+            echo "WARNING: ANDROID_KEYSTORE_BASE64 not set; falling back to debug-signed APK."
+            cd android
+            ./gradlew assembleDebug --stacktrace
+            cd ..
+            cp android/app/build/outputs/apk/debug/*.apk release-apk/NoteJotter-Android.apk
+          fi
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
@@ -210,6 +228,11 @@ jobs:
         with:
           name: NoteJotter-Android-APK
           path: release-files
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
 
       - name: Publish Official GitHub Release
         uses: softprops/action-gh-release@v2

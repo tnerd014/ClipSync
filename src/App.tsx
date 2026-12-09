@@ -29,9 +29,14 @@ import {
   P2pFileManager,
   getSafePreviewMime,
   hasNativeFileOpenSupport,
+  hasNativeSharePicker,
   inferPreviewKind,
   isWebRtcSupported,
+  listNativeSharedFiles,
   openNativeSavedFile,
+  openNativeSharedFile,
+  pickNativeShareFiles,
+  removeNativeSharedFile,
   revealNativeSavedFile,
   sanitizeFilename,
 } from './utils/p2pFiles';
@@ -66,7 +71,53 @@ const DEFAULT_CLOUD_RELAY_URL = (
   .replace(/\/+$/, '');
 
 const SAVED_FILES_STORAGE_KEY = 'notejotter_saved_files';
+const FILE_HISTORY_STORAGE_KEY = 'notejotter_file_history';
 const MAX_STORED_SAVED_FILES = 80;
+const MAX_FILE_HISTORY = 100;
+
+function loadPersistedFileHistory(): SharedFileOffer[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(FILE_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((f: any) => f && typeof f.id === 'string' && typeof f.name === 'string')
+      .slice(0, MAX_FILE_HISTORY)
+      .map((f: any) => ({
+        id: f.id,
+        name: f.name,
+        size: Number(f.size || 0),
+        mime: typeof f.mime === 'string' ? f.mime : 'application/octet-stream',
+        senderDeviceId: typeof f.senderDeviceId === 'string' ? f.senderDeviceId : '',
+        senderDeviceName: typeof f.senderDeviceName === 'string' ? f.senderDeviceName : 'Paired device',
+        createdAt: Number(f.createdAt || Date.now()),
+        encrypted: Boolean(f.encrypted),
+        isLocal: Boolean(f.isLocal),
+        noteId: typeof f.noteId === 'string' ? f.noteId : undefined,
+        localSourceId: typeof f.localSourceId === 'string' ? f.localSourceId : undefined,
+        localSourceKind:
+          f.localSourceKind === 'electron' || f.localSourceKind === 'android' || f.localSourceKind === 'memory'
+            ? f.localSourceKind
+            : undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function persistFileHistory(items: SharedFileOffer[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    const trimmed = items
+      .slice()
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .slice(0, MAX_FILE_HISTORY)
+      .map(({ isOffline: _omit, ...rest }) => rest);
+    safeStorageSet(FILE_HISTORY_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {}
+}
 
 function loadPersistedSavedFiles(): Record<string, SavedFileRecord> {
   if (typeof window === 'undefined') return {};
@@ -514,9 +565,14 @@ export default function App() {
   const e2eeEnabledRef = useRef<boolean>(e2eeEnabled);
   const remotePcTargetRef = useRef<{ host: string; port: number } | null>(remotePcTarget);
   const pinRef = useRef<string>(pin);
+  const electronHostTokenRef = useRef<string>('');
+  const e2eeInsecureWarnedRef = useRef<boolean>(false);
 
   // Direct Peer-to-Peer (WebRTC DataChannel) File Streaming State — zero server storage
   const [sharedFiles, setSharedFiles] = useState<SharedFileOffer[]>([]);
+  const [fileHistory, setFileHistory] = useState<SharedFileOffer[]>(() =>
+    loadPersistedFileHistory()
+  );
   const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferProgress>>({});
   const [savedFiles, setSavedFiles] = useState<Record<string, SavedFileRecord>>(() =>
     loadPersistedSavedFiles()
@@ -529,7 +585,44 @@ export default function App() {
   const localOffersRef = useRef<SharedFileOffer[]>([]);
   const lastWireFilesRef = useRef<any[]>([]);
   const savedFilesRef = useRef<Record<string, SavedFileRecord>>(savedFiles);
+  const fileHistoryRef = useRef<SharedFileOffer[]>(fileHistory);
+  const noteRef = useRef<NoteState>(note);
   const roomScopeRef = useRef<string>('');
+
+  useEffect(() => {
+    fileHistoryRef.current = fileHistory;
+  }, [fileHistory]);
+
+  useEffect(() => {
+    noteRef.current = note;
+  }, [note]);
+
+  const mergeFileHistory = useCallback((incoming: SharedFileOffer[]) => {
+    if (!incoming || incoming.length === 0) return;
+    setFileHistory((prev) => {
+      const byId = new Map<string, SharedFileOffer>();
+      for (const item of prev) {
+        byId.set(item.id, item);
+      }
+      for (const item of incoming) {
+        const existing = byId.get(item.id);
+        byId.set(item.id, {
+          ...(existing || {}),
+          ...item,
+          noteId: item.noteId || existing?.noteId,
+          localSourceId: item.localSourceId || existing?.localSourceId,
+          localSourceKind: item.localSourceKind || existing?.localSourceKind,
+          isLocal: item.isLocal ?? existing?.isLocal,
+        });
+      }
+      const next = Array.from(byId.values())
+        .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        .slice(0, MAX_FILE_HISTORY);
+      fileHistoryRef.current = next;
+      persistFileHistory(next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     e2eeKeyRef.current = e2eeKey;
@@ -557,10 +650,20 @@ export default function App() {
     isHostedHttpsBrowser() ||
     Boolean(remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host));
 
-  const encryptForWire = useCallback(async (plaintext: string): Promise<string> => {
+  const encryptForWire = useCallback(async (plaintext: string): Promise<string | null> => {
     if (!plaintext) return '';
-    if (!e2eeEnabledRef.current || !e2eeKeyRef.current.trim() || !isWebCryptoAvailable()) {
+    if (!e2eeEnabledRef.current || !e2eeKeyRef.current.trim()) {
       return plaintext;
+    }
+    if (!isWebCryptoAvailable()) {
+      if (!e2eeInsecureWarnedRef.current) {
+        e2eeInsecureWarnedRef.current = true;
+        setStatusToast({
+          message: 'E2EE requires HTTPS or native app — sync blocked to avoid plaintext',
+          type: 'info',
+        });
+      }
+      return null;
     }
     return encryptText(plaintext, e2eeKeyRef.current);
   }, []);
@@ -624,6 +727,7 @@ export default function App() {
           senderDeviceName: String(f.senderDeviceName || 'Paired device'),
           createdAt: Number(f.createdAt) || Date.now(),
           encrypted: Boolean(f.encrypted || dec.wasEncrypted),
+          noteId: typeof f.noteId === 'string' ? f.noteId : undefined,
           isLocal,
         });
       }
@@ -695,6 +799,75 @@ export default function App() {
     }
   }, [showToast]);
 
+  // Hydrate persisted native shared files (Electron disk paths / Android SAF URIs) on startup
+  // so previously shared files can be re-downloaded directly whenever devices reconnect
+  useEffect(() => {
+    let active = true;
+    listNativeSharedFiles().then(async (refs) => {
+      if (!active || refs.length === 0) return;
+      const existingBySource = new Map<string, SharedFileOffer>();
+      for (const h of fileHistoryRef.current) {
+        if (h.localSourceId) existingBySource.set(h.localSourceId, h);
+        existingBySource.set(h.id, h);
+      }
+      const hydrated: SharedFileOffer[] = [];
+      for (const ref of refs) {
+        if (!ref.exists) continue;
+        const prev = existingBySource.get(ref.sharedId);
+        const fileId = prev?.id || `file-${ref.sharedId}`;
+        p2pManagerRef.current?.registerNativeLocalFile(fileId, ref);
+        hydrated.push({
+          id: fileId,
+          name: sanitizeFilename(ref.name),
+          size: ref.size,
+          mime: ref.mime || 'application/octet-stream',
+          senderDeviceId: deviceId,
+          senderDeviceName: deviceInfo.name,
+          createdAt: prev?.createdAt || ref.createdAt || Date.now(),
+          encrypted: Boolean(e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable()),
+          isLocal: true,
+          noteId: prev?.noteId,
+          localSourceId: ref.sharedId,
+          localSourceKind: ref.kind,
+        });
+      }
+      if (hydrated.length === 0) return;
+      const existingIds = new Set(localOffersRef.current.map((o) => o.id));
+      const freshLocals = hydrated.filter((h) => !existingIds.has(h.id));
+      if (freshLocals.length > 0) {
+        localOffersRef.current = [...localOffersRef.current, ...freshLocals].slice(0, 50);
+        mergeFileHistory(freshLocals);
+        setSharedFiles((prev) => {
+          const prevIds = new Set(prev.map((p) => p.id));
+          return [...prev, ...freshLocals.filter((f) => !prevIds.has(f.id))];
+        });
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          for (const offer of freshLocals) {
+            const wireName = await encryptForWire(offer.name);
+            if (wireName === null || wsRef.current?.readyState !== WebSocket.OPEN) continue;
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'file:offer',
+                file: {
+                  id: offer.id,
+                  name: wireName,
+                  size: offer.size,
+                  mime: offer.mime,
+                  createdAt: offer.createdAt,
+                  noteId: offer.noteId,
+                  encrypted: offer.encrypted,
+                },
+              })
+            );
+          }
+        }
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [deviceId, deviceInfo.name, encryptForWire, mergeFileHistory]);
+
   // Destroy any active WebRTC connections & revoke in-memory preview URLs on unmount
   useEffect(() => {
     return () => {
@@ -743,15 +916,10 @@ export default function App() {
       const picked = Array.from(fileList || []).filter((f): f is File => Boolean(f));
       if (picked.length === 0) return;
 
-      const MAX_OFFERS = 12;
+      const currentNoteId = noteRef.current.id;
+      const MAX_OFFERS = 50;
       const MAX_FILE_BYTES = 10 * 1024 * 1024 * 1024;
-      const availableSlots = Math.max(0, MAX_OFFERS - sharedFiles.length);
-      if (availableSlots === 0) {
-        showToast('Max 12 files attached at once — remove one first', 'info');
-        return;
-      }
-
-      const toAdd = picked.slice(0, availableSlots);
+      const toAdd = picked.slice(0, 12);
       const encrypted = Boolean(
         e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable()
       );
@@ -785,12 +953,15 @@ export default function App() {
           createdAt: Date.now(),
           encrypted,
           isLocal: true,
+          noteId: currentNoteId,
+          localSourceKind: 'memory',
         };
 
         p2pManagerRef.current?.registerLocalFile(id, file);
         addedOffers.push(offer);
 
         const wireName = await encryptForWire(safeName);
+        if (wireName === null) continue;
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           wsRef.current.send(
             JSON.stringify({
@@ -800,6 +971,8 @@ export default function App() {
                 name: wireName,
                 size: offer.size,
                 mime: offer.mime,
+                createdAt: offer.createdAt,
+                noteId: offer.noteId,
                 encrypted: offer.encrypted,
               },
             })
@@ -809,14 +982,20 @@ export default function App() {
 
       if (addedOffers.length > 0) {
         localOffersRef.current = [...addedOffers, ...localOffersRef.current].slice(0, MAX_OFFERS);
+        mergeFileHistory(addedOffers);
         setSharedFiles((prev) => {
           const addedIds = new Set(addedOffers.map((o) => o.id));
           return [...addedOffers, ...prev.filter((f) => !addedIds.has(f.id))].slice(0, MAX_OFFERS);
         });
+        const newIds = addedOffers.map((o) => o.id);
+        setNote((prev) => ({
+          ...prev,
+          fileIds: Array.from(new Set([...(prev.fileIds || []), ...newIds])),
+        }));
 
         const wsOpen = Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN);
         if (!wsOpen) {
-          showToast('Keep app open — file will appear once connected', 'info');
+          showToast('File attached — will stream once connected', 'info');
         } else if (addedOffers.length === 1) {
           showToast(`Attached ${addedOffers[0].name} — ready to stream`, 'success');
         } else {
@@ -826,14 +1005,124 @@ export default function App() {
         showToast('File exceeds 10 GB transfer limit', 'info');
       }
     },
-    [deviceId, deviceInfo.name, encryptForWire, sharedFiles.length, showToast]
+    [deviceId, deviceInfo.name, encryptForWire, mergeFileHistory, showToast]
   );
 
+  // Native persistent file picker (Electron disk path / Android SAF URI) so shared files survive restarts
+  const handlePickNativeFiles = useCallback(async () => {
+    if (!isWebRtcSupported()) {
+      showToast('Direct P2P file sharing is unsupported in this browser', 'info');
+      return;
+    }
+    const picked = await pickNativeShareFiles();
+    if (picked.length === 0) return;
+
+    const currentNoteId = noteRef.current.id;
+    const encrypted = Boolean(
+      e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable()
+    );
+    const addedOffers: SharedFileOffer[] = [];
+
+    for (const ref of picked) {
+      const fileId = `file-${ref.sharedId}`;
+      const safeName = sanitizeFilename(ref.name);
+      const offer: SharedFileOffer = {
+        id: fileId,
+        name: safeName,
+        size: ref.size,
+        mime: ref.mime || 'application/octet-stream',
+        senderDeviceId: deviceId,
+        senderDeviceName: deviceInfo.name,
+        createdAt: ref.createdAt || Date.now(),
+        encrypted,
+        isLocal: true,
+        noteId: currentNoteId,
+        localSourceId: ref.sharedId,
+        localSourceKind: ref.kind,
+      };
+      p2pManagerRef.current?.registerNativeLocalFile(fileId, ref);
+      addedOffers.push(offer);
+
+      const wireName = await encryptForWire(safeName);
+      if (wireName === null) continue;
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'file:offer',
+            file: {
+              id: offer.id,
+              name: wireName,
+              size: offer.size,
+              mime: offer.mime,
+              createdAt: offer.createdAt,
+              noteId: offer.noteId,
+              encrypted: offer.encrypted,
+            },
+          })
+        );
+      }
+    }
+
+    if (addedOffers.length > 0) {
+      localOffersRef.current = [...addedOffers, ...localOffersRef.current].slice(0, 50);
+      mergeFileHistory(addedOffers);
+      setSharedFiles((prev) => {
+        const addedIds = new Set(addedOffers.map((o) => o.id));
+        return [...addedOffers, ...prev.filter((f) => !addedIds.has(f.id))].slice(0, 50);
+      });
+      const newIds = addedOffers.map((o) => o.id);
+      const nextFileIds = Array.from(new Set([...(noteRef.current.fileIds || []), ...newIds]));
+      setNote((prev) => ({
+        ...prev,
+        fileIds: nextFileIds,
+      }));
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        const wireContent = await encryptForWire(noteRef.current.content || '');
+        if (wireContent !== null) {
+          wsRef.current.send(
+            JSON.stringify({
+              type: 'text:update',
+              sessionId,
+              noteId: currentNoteId,
+              fileIds: nextFileIds,
+              content: wireContent,
+              rev: (noteRef.current.rev || 0) + 1,
+              deviceId,
+              deviceName: deviceInfo.name,
+              updatedAt: Date.now(),
+            })
+          );
+        }
+      }
+      showToast(
+        addedOffers.length === 1
+          ? `Attached ${addedOffers[0].name}`
+          : `Attached ${addedOffers.length} files`,
+        'success'
+      );
+    }
+  }, [deviceId, deviceInfo.name, encryptForWire, mergeFileHistory, sessionId, showToast]);
+
   const handleRemoveFile = useCallback((fileId: string) => {
+    const existing = fileHistoryRef.current.find((f) => f.id === fileId);
+    if (existing?.localSourceId && (existing.localSourceKind === 'electron' || existing.localSourceKind === 'android')) {
+      void removeNativeSharedFile(existing.localSourceId, existing.localSourceKind);
+    }
     p2pManagerRef.current?.unregisterLocalFile(fileId);
     localOffersRef.current = localOffersRef.current.filter((f) => f.id !== fileId);
     lastWireFilesRef.current = lastWireFilesRef.current.filter((f) => f?.id !== fileId);
     setSharedFiles((prev) => prev.filter((f) => f.id !== fileId));
+    setFileHistory((prev) => {
+      const next = prev.filter((f) => f.id !== fileId);
+      fileHistoryRef.current = next;
+      persistFileHistory(next);
+      return next;
+    });
+    setNote((prev) =>
+      prev.fileIds?.includes(fileId)
+        ? { ...prev, fileIds: prev.fileIds.filter((id) => id !== fileId) }
+        : prev
+    );
     setFileTransfers((prev) => {
       if (!(fileId in prev)) return prev;
       const next = { ...prev };
@@ -918,6 +1207,18 @@ export default function App() {
   const handleOpenFile = useCallback(
     async (offer: SharedFileOffer) => {
       if (offer.isLocal) {
+        const nativeRef = p2pManagerRef.current?.getNativeLocalFile(offer.id);
+        if (nativeRef) {
+          const res = await openNativeSharedFile(nativeRef.sharedId, nativeRef.kind);
+          if (res.ok) {
+            if (res.revealedOnly) showToast('Shown in folder for safety', 'info');
+            return;
+          }
+          if (res.missing) {
+            showToast('File was moved or deleted on this device', 'info');
+            return;
+          }
+        }
         const localFile = p2pManagerRef.current?.getLocalFile(offer.id);
         if (!localFile) {
           showToast('File is no longer loaded in this session', 'info');
@@ -1021,6 +1322,9 @@ export default function App() {
       setIsElectron(true);
 
       electronAPI.getLocalInfo().then((info: any) => {
+        if (typeof info?.hostToken === 'string' && info.hostToken) {
+          electronHostTokenRef.current = info.hostToken;
+        }
         if (info?.allIps && Array.isArray(info.allIps)) {
           setAllIps(info.allIps);
         }
@@ -1210,18 +1514,37 @@ export default function App() {
 
       const isSecureWs = /^wss:\/\//i.test(wsUrl);
 
-      if (
-        IS_PLAY_STORE_BUILD &&
-        /^ws:\/\//i.test(wsUrl) &&
-        !/^ws:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(wsUrl)
-      ) {
+      const isPrivateLanWsUrl = (rawWsUrl: string): boolean => {
+        try {
+          const parsed = new URL(rawWsUrl);
+          const h = parsed.hostname.toLowerCase();
+          if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) {
+            return true;
+          }
+          if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+          if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+          if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+          const m172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(h);
+          if (m172) {
+            const second = parseInt(m172[1], 10);
+            if (second >= 16 && second <= 31) return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      };
+
+      // Allow zero-server ws:// strictly on private local Wi-Fi / hotspot IPs;
+      // require encrypted wss:// for any public internet host.
+      if (/^ws:\/\//i.test(wsUrl) && !isPrivateLanWsUrl(wsUrl)) {
         setNeedsPairing(false);
         setIsConnected(false);
         setConnectionFeedback({
           phase: 'blocked-cleartext',
-          label: 'Local Wi-Fi QR blocked',
+          label: 'Encrypted https:// required',
           detail:
-            'Play Store builds require encrypted https:// sync. Switch your PC to the Internet tab and scan that QR instead.',
+            'Unencrypted ws:// is only allowed on local Wi-Fi. Use https:// for internet connections.',
           targetHost: displayTargetHost,
           room: sessionId,
           isSecure: false,
@@ -1268,6 +1591,21 @@ export default function App() {
           setPinErrorMessage(null);
           lastPongRef.current = Date.now();
 
+          // Ensure Electron host auth token is loaded before sending local loopback join
+          if (
+            isElectron &&
+            !isJoiningRemotePc &&
+            !electronHostTokenRef.current &&
+            (window as any).electronAPI?.getLocalInfo
+          ) {
+            try {
+              const info = await (window as any).electronAPI.getLocalInfo();
+              if (typeof info?.hostToken === 'string' && info.hostToken) {
+                electronHostTokenRef.current = info.hostToken;
+              }
+            } catch {}
+          }
+
           // Load latest local note & history and encrypt before handshake when E2EE is active
           let localHistoryToMerge: ClipItem[] = [];
           let localNoteToMerge: NoteState | undefined = undefined;
@@ -1276,22 +1614,26 @@ export default function App() {
             if (rawHist) {
               const parsedHist: ClipItem[] = JSON.parse(rawHist);
               if (Array.isArray(parsedHist)) {
-                localHistoryToMerge = await Promise.all(
-                  parsedHist.map(async (clip) => ({
-                    ...clip,
-                    content: await encryptForWire(clip.content || ''),
-                  }))
+                const encryptedClips = await Promise.all(
+                  parsedHist.map(async (clip) => {
+                    const wire = await encryptForWire(clip.content || '');
+                    return wire === null ? null : { ...clip, content: wire };
+                  })
                 );
+                localHistoryToMerge = encryptedClips.filter((c): c is ClipItem => c !== null);
               }
             }
             const rawNote = localStorage.getItem('clipsync_note');
             if (rawNote) {
               const parsedNote: NoteState = JSON.parse(rawNote);
               if (parsedNote && typeof parsedNote.content === 'string') {
-                localNoteToMerge = {
-                  ...parsedNote,
-                  content: await encryptForWire(parsedNote.content),
-                };
+                const wire = await encryptForWire(parsedNote.content);
+                if (wire !== null) {
+                  localNoteToMerge = {
+                    ...parsedNote,
+                    content: wire,
+                  };
+                }
               }
             }
           } catch {
@@ -1305,6 +1647,7 @@ export default function App() {
               type: 'join',
               sessionId,
               pin: pinRef.current,
+              hostToken: isElectron && !isJoiningRemotePc ? electronHostTokenRef.current : undefined,
               deviceId,
               deviceName: deviceInfo.name,
               deviceType: currentPlatform === 'android' ? 'mobile' : 'desktop',
@@ -1320,6 +1663,7 @@ export default function App() {
             for (const offer of localOffersRef.current) {
               if (!p2pManagerRef.current.hasLocalFile(offer.id)) continue;
               const wireName = await encryptForWire(offer.name);
+              if (wireName === null) continue;
               if (ws.readyState !== WebSocket.OPEN) break;
               ws.send(
                 JSON.stringify({
@@ -1329,6 +1673,8 @@ export default function App() {
                     name: wireName,
                     size: offer.size,
                     mime: offer.mime,
+                    createdAt: offer.createdAt,
+                    noteId: offer.noteId,
                     encrypted: Boolean(
                       e2eeEnabledRef.current && e2eeKeyRef.current.trim() && isWebCryptoAvailable()
                     ),
@@ -1426,7 +1772,9 @@ export default function App() {
                 const pendingLocals = localOffersRef.current.filter(
                   (l) => !decodedIds.has(l.id) && p2pManagerRef.current?.hasLocalFile(l.id)
                 );
-                setSharedFiles([...pendingLocals, ...decoded]);
+                const combined = [...pendingLocals, ...decoded];
+                setSharedFiles(combined);
+                mergeFileHistory(combined);
               }
               if (remoteOnly.length > 0) {
                 setConnectionFeedback({
@@ -1498,6 +1846,8 @@ export default function App() {
                 }
                 return {
                   ...prev,
+                  id: typeof msg.noteId === 'string' && msg.noteId.trim() ? msg.noteId : prev.id,
+                  fileIds: Array.isArray(msg.fileIds) ? msg.fileIds : prev.fileIds,
                   content: dec.text,
                   rev: msg.rev || (prev.rev || 0) + 1,
                   updatedAt: msg.updatedAt || Date.now(),
@@ -1580,6 +1930,7 @@ export default function App() {
                 lastWireFilesRef.current = msg.files;
                 const decoded = await decryptFileOffers(msg.files);
                 setSharedFiles(decoded);
+                mergeFileHistory(decoded);
               }
             } else if (msg.type === 'file:request') {
               if (
@@ -1688,9 +2039,12 @@ export default function App() {
     if (textDebounceRef.current) clearTimeout(textDebounceRef.current);
     textDebounceRef.current = setTimeout(async () => {
       const wireContent = await encryptForWire(newContent);
+      if (wireContent === null) return;
       const payload = {
         type: 'text:update',
         sessionId,
+        noteId: noteRef.current.id,
+        fileIds: noteRef.current.fileIds || [],
         content: wireContent,
         rev: nextRev,
         deviceId,
@@ -1734,23 +2088,29 @@ export default function App() {
     }
   };
 
-  // Explicit Save to History (encrypts wire clip when E2EE is active)
-  const handleSaveToHistory = (content: string) => {
+  // Explicit Save to History (encrypts wire clip when E2EE is active, preserves per-note fileIds)
+  const handleSaveToHistory = (content: string, overrideFileIds?: string[], overrideNoteId?: string) => {
     const trimmed = content.trim();
-    if (!trimmed) return;
-    lastSavedContentRef.current = trimmed;
+    const attachedIds = Array.isArray(overrideFileIds) ? overrideFileIds : (noteRef.current.fileIds || []);
+    const activeNoteId = overrideNoteId || noteRef.current.id;
+    if (!trimmed && attachedIds.length === 0) return;
+    const displayContent = trimmed || `[${attachedIds.length} attached ${attachedIds.length === 1 ? 'file' : 'files'}]`;
+    lastSavedContentRef.current = displayContent;
 
     const newClip: ClipItem = {
       id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      content: trimmed,
+      content: displayContent,
       timestamp: Date.now(),
       device: deviceInfo.name,
       deviceType: currentPlatform === 'android' ? 'mobile' : 'desktop',
+      noteId: activeNoteId,
+      fileIds: attachedIds.length > 0 ? attachedIds : undefined,
     };
 
-    setHistory((prev) => [newClip, ...prev.filter((c) => c.content !== trimmed)].slice(0, 50));
+    setHistory((prev) => [newClip, ...prev.filter((c) => c.content !== displayContent || c.noteId !== activeNoteId)].slice(0, 50));
 
-    encryptForWire(trimmed).then((wireContent) => {
+    encryptForWire(displayContent).then((wireContent) => {
+      if (wireContent === null) return;
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
@@ -1764,8 +2124,45 @@ export default function App() {
     showToast('Saved to history', 'success');
   };
 
-  const handleRestoreClip = (content: string) => {
-    handleTextChange(content);
+  const handleRestoreClip = (clipOrContent: ClipItem | string) => {
+    const isClipObj = typeof clipOrContent !== 'string';
+    const content = isClipObj ? clipOrContent.content : clipOrContent;
+    const restoredNoteId = isClipObj && clipOrContent.noteId ? clipOrContent.noteId : `note-${Date.now()}`;
+    const restoredFileIds = isClipObj && Array.isArray(clipOrContent.fileIds) ? clipOrContent.fileIds : [];
+    const nextRev = (noteRef.current.rev || 0) + 1;
+    const now = Date.now();
+
+    setNote((prev) => ({
+      ...prev,
+      id: restoredNoteId,
+      content,
+      fileIds: restoredFileIds,
+      rev: nextRev,
+      updatedAt: now,
+      updatedBy: deviceInfo.name,
+    }));
+    lastSavedContentRef.current = content;
+
+    encryptForWire(content).then((wireContent) => {
+      if (wireContent === null) return;
+      const payload = {
+        type: 'text:update',
+        sessionId,
+        noteId: restoredNoteId,
+        fileIds: restoredFileIds,
+        content: wireContent,
+        rev: nextRev,
+        deviceId,
+        deviceName: deviceInfo.name,
+        updatedAt: now,
+      };
+      if (!remotePcTargetRef.current && (window as any).electronAPI?.broadcast) {
+        (window as any).electronAPI.broadcast(payload);
+      }
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify(payload));
+      }
+    });
     showToast('Note restored', 'success');
   };
 
@@ -1825,13 +2222,15 @@ export default function App() {
   const handleNewNote = () => {
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current);
     const trimmedCurrent = note.content.trim();
-    if (trimmedCurrent) {
-      handleSaveToHistory(trimmedCurrent);
+    const currentFileIds = note.fileIds || [];
+    if (trimmedCurrent || currentFileIds.length > 0) {
+      handleSaveToHistory(trimmedCurrent, currentFileIds, note.id);
     }
 
     const freshNote: NoteState = {
       id: `note-${Date.now()}`,
       content: '',
+      fileIds: [],
       color: 'yellow',
       fontSize: 'base',
       updatedAt: Date.now(),
@@ -1846,6 +2245,8 @@ export default function App() {
         JSON.stringify({
           type: 'text:update',
           sessionId,
+          noteId: freshNote.id,
+          fileIds: [],
           content: '',
           rev: freshNote.rev,
           deviceId,
@@ -2299,6 +2700,38 @@ export default function App() {
     [isElectron, showToast]
   );
 
+  // Compute unified file history (live online offers + remembered offline files)
+  const onlineFileIds = new Set(sharedFiles.map((f) => f.id));
+  const mergedFilesMap = new Map<string, SharedFileOffer>();
+  for (const h of fileHistory) {
+    const isLocalFile = Boolean(h.isLocal || h.senderDeviceId === deviceId);
+    const hasLocalBacking = isLocalFile && Boolean(p2pManagerRef.current?.hasLocalFile(h.id));
+    mergedFilesMap.set(h.id, {
+      ...h,
+      isLocal: isLocalFile,
+      isOffline: isLocalFile ? !hasLocalBacking : !onlineFileIds.has(h.id),
+    });
+  }
+  for (const live of sharedFiles) {
+    const existing = mergedFilesMap.get(live.id);
+    mergedFilesMap.set(live.id, {
+      ...(existing || {}),
+      ...live,
+      noteId: live.noteId || existing?.noteId,
+      isOffline: false,
+    });
+  }
+  const allKnownFiles = Array.from(mergedFilesMap.values()).sort(
+    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+  );
+
+  // Per-note attachments: only show files belonging to the current note
+  const activeNoteFileIdSet = new Set(note.fileIds || []);
+  const activeNoteFiles = allKnownFiles.filter(
+    (f) => activeNoteFileIdSet.has(f.id) || (f.noteId && f.noteId === note.id)
+  );
+  const nativeSharePickerHandler = hasNativeSharePicker() ? handlePickNativeFiles : undefined;
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col font-sans select-none bg-[#1c1815] text-neutral-100">
       {/* Succinct SwiftUI Pairing Pill */}
@@ -2404,10 +2837,12 @@ export default function App() {
           onOpenTroubleshoot={() => setIsTroubleshootOpen(true)}
           onNewNote={handleNewNote}
           remoteTypingDevice={remoteTypingDevice}
-          sharedFiles={sharedFiles}
+          sharedFiles={activeNoteFiles}
+          allFiles={allKnownFiles}
           fileTransfers={fileTransfers}
           savedFiles={savedFiles}
           onAttachFiles={handleAttachFiles}
+          onPickNativeFiles={nativeSharePickerHandler}
           onDownloadFile={(file) => handleDownloadFile(file, false)}
           onOpenFile={handleOpenFile}
           onRemoveFile={handleRemoveFile}
@@ -2434,10 +2869,12 @@ export default function App() {
           onNewNote={handleNewNote}
           onOpenPermissions={() => setIsPermissionsOpen(true)}
           remoteTypingDevice={remoteTypingDevice}
-          sharedFiles={sharedFiles}
+          sharedFiles={activeNoteFiles}
+          allFiles={allKnownFiles}
           fileTransfers={fileTransfers}
           savedFiles={savedFiles}
           onAttachFiles={handleAttachFiles}
+          onPickNativeFiles={nativeSharePickerHandler}
           onDownloadFile={(file) => handleDownloadFile(file, false)}
           onOpenFile={handleOpenFile}
           onRemoveFile={handleRemoveFile}

@@ -9,6 +9,7 @@ import {
   ArrowDownToLine,
   FolderOpen,
   RotateCcw,
+  Wifi,
 } from 'lucide-react';
 import { SaveLocationInfo } from '../types';
 import {
@@ -139,6 +140,11 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     canChange: false,
   });
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [scanningLan, setScanningLan] = useState(false);
+  const [discoveredPcs, setDiscoveredPcs] = useState<Array<{ ip: string; port: number; name: string }>>([]);
+  const [lanScanDone, setLanScanDone] = useState(false);
+  const hasNativeLanDiscovery =
+    typeof window !== 'undefined' && typeof (window as any).NoteJotterLan?.discoverHosts === 'function';
 
   useEffect(() => {
     if (!isOpen) return;
@@ -170,6 +176,9 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       setTestStatus('idle');
       setUpdateMsg(null);
       setCheckingUpdate(false);
+      setScanningLan(false);
+      setDiscoveredPcs([]);
+      setLanScanDone(false);
       if (!IS_PLAY_STORE_BUILD) {
         const existingRepo = getConfiguredGitHubRepo();
         setRepoInput(existingRepo);
@@ -194,6 +203,33 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
       return;
     }
     setEditIp(val);
+  };
+
+  const runLanDiscovery = () => {
+    const bridge = (window as any).NoteJotterLan;
+    if (!bridge || typeof bridge.discoverHosts !== 'function') return;
+    setScanningLan(true);
+    setLanScanDone(false);
+    setTimeout(() => {
+      try {
+        const raw = bridge.discoverHosts(900);
+        const parsed = JSON.parse(raw || '[]');
+        if (Array.isArray(parsed)) {
+          setDiscoveredPcs(
+            parsed.filter(
+              (h: any) => h && typeof h.ip === 'string' && typeof h.port === 'number'
+            )
+          );
+        } else {
+          setDiscoveredPcs([]);
+        }
+      } catch {
+        setDiscoveredPcs([]);
+      } finally {
+        setScanningLan(false);
+        setLanScanDone(true);
+      }
+    }, 20);
   };
 
   const runNetworkDiagnostic = async () => {
@@ -310,6 +346,49 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
               className="col-span-1 px-2 py-1.5 bg-white/[0.07] disabled:opacity-40 rounded-xl font-mono text-[11px] text-white text-center outline-none placeholder:text-neutral-500"
             />
           </div>
+
+          {hasNativeLanDiscovery && (
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={runLanDiscovery}
+                disabled={scanningLan}
+                className="w-full py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 active:scale-[0.98] text-emerald-300 rounded-xl text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer transition-all"
+              >
+                <Wifi className={`w-3 h-3 ${scanningLan ? 'animate-pulse' : ''}`} />
+                <span>{scanningLan ? 'Scanning Wi-Fi...' : 'Find PC on Wi-Fi'}</span>
+              </button>
+              {discoveredPcs.length > 0 && (
+                <div className="space-y-1">
+                  {discoveredPcs.map((pc) => (
+                    <button
+                      key={`${pc.ip}:${pc.port}`}
+                      type="button"
+                      onClick={() => {
+                        setEditIp(pc.ip);
+                        setEditPort(String(pc.port));
+                        setEditRoom('');
+                        setTestStatus('idle');
+                      }}
+                      className="w-full px-2.5 py-1.5 bg-white/[0.07] hover:bg-white/15 rounded-xl text-left flex items-center justify-between gap-2 cursor-pointer transition-all"
+                    >
+                      <span className="text-[11px] font-medium text-neutral-100 truncate">
+                        {pc.name}
+                      </span>
+                      <span className="font-mono text-[10px] text-emerald-300 shrink-0">
+                        {pc.ip}:{pc.port}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {lanScanDone && discoveredPcs.length === 0 && (
+                <p className="text-[10px] text-neutral-400 text-center">
+                  No PC found on this Wi-Fi — open NoteJotter on PC
+                </p>
+              )}
+            </div>
+          )}
 
           {showRoomField && (
             <input

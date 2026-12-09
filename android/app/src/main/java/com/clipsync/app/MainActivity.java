@@ -2,18 +2,21 @@ package com.clipsync.app;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
@@ -25,9 +28,21 @@ import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
@@ -48,6 +63,7 @@ public class MainActivity extends BridgeActivity {
     private static final String KEY_SAVE_TREE_URI = "save_tree_uri";
     private static final String KEY_SAVE_LABEL = "save_folder_label";
     private static final String KEY_SAVED_URIS = "saved_file_uris_json";
+    private static final String KEY_SHARED_FILES = "shared_file_records_json";
 
     private static final Set<String> DANGEROUS_EXTENSIONS = new HashSet<>();
     static {
@@ -67,7 +83,9 @@ public class MainActivity extends BridgeActivity {
 
     private final Map<String, PendingSave> pendingSaves = new ConcurrentHashMap<>();
     private final Set<String> allowedSavedUris = ConcurrentHashMap.newKeySet();
+    private final Map<String, JSONObject> sharedFileMap = new ConcurrentHashMap<>();
     private ActivityResultLauncher<Intent> folderPickerLauncher;
+    private ActivityResultLauncher<Intent> shareFilesPickerLauncher;
 
     private static final class PendingSave {
         final OutputStream stream;
@@ -125,21 +143,44 @@ public class MainActivity extends BridgeActivity {
             }
         );
 
+        shareFilesPickerLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                JSONArray picked = new JSONArray();
+                if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                    Intent data = result.getData();
+                    ClipData clip = data.getClipData();
+                    if (clip != null && clip.getItemCount() > 0) {
+                        int count = Math.min(clip.getItemCount(), 12);
+                        for (int i = 0; i < count; i++) {
+                            Uri u = clip.getItemAt(i).getUri();
+                            JSONObject rec = registerPersistentShareUri(u);
+                            if (rec != null) picked.put(rec);
+                        }
+                    } else if (data.getData() != null) {
+                        JSONObject rec = registerPersistentShareUri(data.getData());
+                        if (rec != null) picked.put(rec);
+                    }
+                }
+                notifyShareFilesPicked(picked);
+            }
+        );
+
         super.onCreate(savedInstanceState);
         loadAllowedSavedUris();
+        loadSharedFilesRegistry();
 
         WebView webView = getBridge() != null ? getBridge().getWebView() : null;
         if (webView != null) {
-            // Allow plain local Wi-Fi (ws://192.168.x.x) in DEBUG builds only so
-            // developers/GitHub APK users can test offline LAN alongside https:// rooms.
-            // Play Store RELEASE builds keep strict HTTPS/WSS-only mixed-content blocking.
-            boolean isDebuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-            if (isDebuggable) {
-                webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-            }
+            // Allow local Wi-Fi / hotspot WebSocket sync (ws://192.168.x.x) from https://localhost
+            // so zero-server LAN mode works in release builds while keeping WebCrypto AES-256-GCM E2EE.
+            // The JS layer blocks ws:// for any non-private public host.
+            webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
             // Native chunked file saver, folder picker & viewer bridge (zero storage permissions needed)
             webView.addJavascriptInterface(new NoteJotterFileBridge(), "NoteJotterFiles");
+            // Native local Wi-Fi UDP discovery bridge (finds nearby NoteJotter PCs with zero server)
+            webView.addJavascriptInterface(new NoteJotterLanBridge(), "NoteJotterLan");
         }
     }
 
@@ -663,6 +704,343 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void abortSave(String token) {
             abortInternal(token);
+        }
+
+        @JavascriptInterface
+        public boolean pickShareFiles() {
+            try {
+                runOnUiThread(() -> {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("*/*");
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                        intent.addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION |
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        );
+                        shareFilesPickerLauncher.launch(intent);
+                    } catch (Exception ignored) {
+                        notifyShareFilesPicked(new JSONArray());
+                    }
+                });
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String listSharedFiles() {
+            JSONArray out = new JSONArray();
+            for (JSONObject rec : sharedFileMap.values()) {
+                try {
+                    String uriStr = rec.optString("uri", "");
+                    boolean exists = !uriStr.isEmpty() && checkUriExists(Uri.parse(uriStr));
+                    JSONObject item = new JSONObject();
+                    item.put("sharedId", rec.optString("sharedId"));
+                    item.put("name", rec.optString("name"));
+                    item.put("size", rec.optLong("size", 0));
+                    item.put("mime", rec.optString("mime", "application/octet-stream"));
+                    item.put("createdAt", rec.optLong("createdAt", 0));
+                    item.put("exists", exists);
+                    out.put(item);
+                } catch (Exception ignored) {}
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String readSharedChunk(String sharedId, long offset, int length) {
+            JSONObject out = new JSONObject();
+            try {
+                if (sharedId == null || !sharedFileMap.containsKey(sharedId)) {
+                    out.put("ok", false);
+                    out.put("missing", true);
+                    out.put("reason", "File reference unavailable");
+                    return out.toString();
+                }
+                JSONObject rec = sharedFileMap.get(sharedId);
+                Uri uri = Uri.parse(rec.optString("uri", ""));
+                int safeLen = Math.max(1, Math.min(256 * 1024, length > 0 ? length : 65536));
+                long safeOffset = Math.max(0L, offset);
+                byte[] buf = new byte[safeLen];
+                int totalRead = -1;
+
+                // Fast O(1) random-access seek via FileChannel for local/SAF files (avoids O(n^2) skip on large videos)
+                try (AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(uri, "r")) {
+                    if (afd != null) {
+                        long startOffset = Math.max(0L, afd.getStartOffset());
+                        try (FileInputStream fis = new FileInputStream(afd.getFileDescriptor())) {
+                            FileChannel channel = fis.getChannel();
+                            channel.position(startOffset + safeOffset);
+                            ByteBuffer bb = ByteBuffer.wrap(buf);
+                            int readSum = 0;
+                            while (readSum < safeLen) {
+                                int n = channel.read(bb);
+                                if (n <= 0) break;
+                                readSum += n;
+                            }
+                            totalRead = readSum;
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Fall back to sequential InputStream for non-seekable virtual documents
+                }
+
+                if (totalRead < 0) {
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) {
+                            out.put("ok", false);
+                            out.put("missing", true);
+                            out.put("reason", "File was moved or deleted on Android");
+                            return out.toString();
+                        }
+                        long remainingSkip = safeOffset;
+                        while (remainingSkip > 0) {
+                            long skipped = in.skip(remainingSkip);
+                            if (skipped <= 0) break;
+                            remainingSkip -= skipped;
+                        }
+                        totalRead = 0;
+                        while (totalRead < safeLen) {
+                            int n = in.read(buf, totalRead, safeLen - totalRead);
+                            if (n <= 0) break;
+                            totalRead += n;
+                        }
+                    }
+                }
+
+                out.put("ok", true);
+                out.put("bytesRead", totalRead);
+                out.put("base64", totalRead > 0 ? Base64.encodeToString(buf, 0, totalRead, Base64.NO_WRAP) : "");
+                return out.toString();
+            } catch (Exception e) {
+                try {
+                    out.put("ok", false);
+                    out.put("missing", true);
+                    out.put("reason", "Could not read shared file");
+                } catch (Exception ignored) {}
+                return out.toString();
+            }
+        }
+
+        @JavascriptInterface
+        public String openSharedFile(String sharedId) {
+            JSONObject out = new JSONObject();
+            try {
+                JSONObject rec = sharedId != null ? sharedFileMap.get(sharedId) : null;
+                if (rec == null) {
+                    out.put("ok", false);
+                    out.put("missing", true);
+                    out.put("reason", "File reference unavailable");
+                    return out.toString();
+                }
+                Uri uri = Uri.parse(rec.optString("uri", ""));
+                if (!checkUriExists(uri)) {
+                    out.put("ok", false);
+                    out.put("missing", true);
+                    out.put("reason", "File was moved or deleted");
+                    return out.toString();
+                }
+                String safeMime = resolveSafeMimeType(rec.optString("name", "file"), rec.optString("mime", ""));
+                runOnUiThread(() -> {
+                    try {
+                        Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                        viewIntent.setDataAndType(uri, safeMime);
+                        viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        Intent chooser = Intent.createChooser(viewIntent, "Open with");
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(chooser);
+                    } catch (Exception ignored) {}
+                });
+                out.put("ok", true);
+                return out.toString();
+            } catch (Exception e) {
+                try {
+                    out.put("ok", false);
+                    out.put("reason", "Could not open file");
+                } catch (Exception ignored) {}
+                return out.toString();
+            }
+        }
+
+        @JavascriptInterface
+        public boolean removeSharedFile(String sharedId) {
+            if (sharedId == null) return false;
+            boolean removed = sharedFileMap.remove(sharedId) != null;
+            if (removed) persistSharedFilesRegistry();
+            return removed;
+        }
+    }
+
+    private void loadSharedFilesRegistry() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            String raw = prefs.getString(KEY_SHARED_FILES, "[]");
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj != null && !obj.optString("sharedId", "").isEmpty()) {
+                    sharedFileMap.put(obj.optString("sharedId"), obj);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void persistSharedFilesRegistry() {
+        try {
+            JSONArray arr = new JSONArray();
+            int count = 0;
+            for (JSONObject obj : sharedFileMap.values()) {
+                arr.put(obj);
+                if (++count >= MAX_TRACKED_SAVED_URIS) break;
+            }
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            prefs.edit().putString(KEY_SHARED_FILES, arr.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private JSONObject registerPersistentShareUri(Uri uri) {
+        if (uri == null) return null;
+        try {
+            try {
+                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {}
+            String name = "shared_file";
+            long size = 0L;
+            try (Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    int sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                    if (nameIdx >= 0) {
+                        String n = cursor.getString(nameIdx);
+                        if (n != null && !n.trim().isEmpty()) name = n.trim();
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx);
+                    }
+                }
+            } catch (Exception ignored) {}
+            String mime = getContentResolver().getType(uri);
+            if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+            String sharedId = UUID.randomUUID().toString();
+            long now = System.currentTimeMillis();
+
+            JSONObject stored = new JSONObject();
+            stored.put("sharedId", sharedId);
+            stored.put("uri", uri.toString());
+            stored.put("name", name);
+            stored.put("size", size);
+            stored.put("mime", mime);
+            stored.put("createdAt", now);
+            sharedFileMap.put(sharedId, stored);
+            persistSharedFilesRegistry();
+
+            JSONObject publicInfo = new JSONObject();
+            publicInfo.put("sharedId", sharedId);
+            publicInfo.put("name", name);
+            publicInfo.put("size", size);
+            publicInfo.put("mime", mime);
+            publicInfo.put("createdAt", now);
+            return publicInfo;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void notifyShareFilesPicked(JSONArray picked) {
+        final String json = picked.toString();
+        runOnUiThread(() -> {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('notejotter:files-picked', { detail: " + json + " }));",
+                    null
+                );
+            }
+        });
+    }
+
+    private final class NoteJotterLanBridge {
+        private static final int DISCOVERY_PORT = 8433;
+        private static final String DISCOVERY_PROBE = "NOTEJOTTER_DISCOVER_V1";
+
+        @JavascriptInterface
+        public String discoverHosts(int timeoutMs) {
+            int clampedTimeout = Math.max(300, Math.min(timeoutMs > 0 ? timeoutMs : 900, 2500));
+            JSONArray results = new JSONArray();
+            Set<String> seenIps = new HashSet<>();
+            DatagramSocket socket = null;
+            try {
+                socket = new DatagramSocket();
+                socket.setBroadcast(true);
+                byte[] probeBytes = DISCOVERY_PROBE.getBytes(StandardCharsets.UTF_8);
+
+                // Send to global broadcast + each active IPv4 interface's directed subnet broadcast
+                Set<InetAddress> targets = new HashSet<>();
+                try {
+                    targets.add(InetAddress.getByName("255.255.255.255"));
+                } catch (Exception ignored) {}
+                try {
+                    Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                    while (ifaces != null && ifaces.hasMoreElements()) {
+                        NetworkInterface ni = ifaces.nextElement();
+                        if (!ni.isUp() || ni.isLoopback()) continue;
+                        for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                            InetAddress bcast = ia.getBroadcast();
+                            if (bcast != null) targets.add(bcast);
+                        }
+                    }
+                } catch (Exception ignored) {}
+
+                for (InetAddress target : targets) {
+                    try {
+                        DatagramPacket sendPacket = new DatagramPacket(
+                            probeBytes,
+                            probeBytes.length,
+                            target,
+                            DISCOVERY_PORT
+                        );
+                        socket.send(sendPacket);
+                    } catch (Exception ignored) {}
+                }
+
+                long deadline = System.currentTimeMillis() + clampedTimeout;
+                byte[] buf = new byte[1024];
+                while (System.currentTimeMillis() < deadline && results.length() < 12) {
+                    int remaining = (int) Math.max(50, deadline - System.currentTimeMillis());
+                    socket.setSoTimeout(remaining);
+                    DatagramPacket recv = new DatagramPacket(buf, buf.length);
+                    try {
+                        socket.receive(recv);
+                    } catch (SocketTimeoutException ste) {
+                        break;
+                    }
+                    String text = new String(recv.getData(), 0, recv.getLength(), StandardCharsets.UTF_8).trim();
+                    try {
+                        JSONObject obj = new JSONObject(text);
+                        if (!"NoteJotter".equals(obj.optString("app"))) continue;
+                        String senderIp = recv.getAddress() != null ? recv.getAddress().getHostAddress() : "";
+                        String ip = (senderIp != null && !senderIp.isEmpty()) ? senderIp : obj.optString("ip", "");
+                        int port = obj.optInt("port", 8432);
+                        String name = obj.optString("name", "Windows PC");
+                        if (ip.isEmpty() || port < 1 || port > 65535 || seenIps.contains(ip)) continue;
+                        seenIps.add(ip);
+                        JSONObject hostObj = new JSONObject();
+                        hostObj.put("ip", ip);
+                        hostObj.put("port", port);
+                        hostObj.put("name", name.length() > 48 ? name.substring(0, 48) : name);
+                        results.put(hostObj);
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Exception ignored) {}
+                }
+            }
+            return results.toString();
         }
     }
 }

@@ -64,6 +64,11 @@ interface AndroidFileBridge {
   pickSaveFolder?: () => boolean;
   openSavedFile?: (uri: string, fileName: string, mime: string) => string;
   savedFileExists?: (uri: string) => boolean;
+  pickShareFiles?: () => boolean;
+  listSharedFiles?: () => string;
+  readSharedChunk?: (sharedId: string, offset: number, length: number) => string;
+  openSharedFile?: (sharedId: string) => string;
+  removeSharedFile?: (sharedId: string) => boolean;
 }
 
 interface ElectronFileBridge {
@@ -77,6 +82,168 @@ interface ElectronFileBridge {
   openSavedFile?: (savedId: string) => Promise<{ ok: boolean; revealedOnly?: boolean; missing?: boolean; reason?: string }>;
   revealSavedFile?: (savedId: string) => Promise<{ ok: boolean; missing?: boolean; reason?: string }>;
   checkSavedFile?: (savedId: string) => Promise<{ exists: boolean }>;
+  pickShareFiles?: () => Promise<Array<{ sharedId: string; name: string; size: number; mime: string; createdAt: number }>>;
+  listSharedFiles?: () => Promise<Array<{ sharedId: string; name: string; size: number; mime: string; createdAt: number; exists: boolean }>>;
+  readSharedFileChunk?: (sharedId: string, offset: number, length: number) => Promise<{ ok: boolean; bytesRead?: number; base64?: string; missing?: boolean; reason?: string }>;
+  openSharedFile?: (sharedId: string) => Promise<{ ok: boolean; revealedOnly?: boolean; missing?: boolean; reason?: string }>;
+  removeSharedFile?: (sharedId: string) => Promise<boolean>;
+}
+
+export interface NativeSharedFileRef {
+  sharedId: string;
+  name: string;
+  size: number;
+  mime: string;
+  createdAt: number;
+  kind: 'electron' | 'android';
+  exists?: boolean;
+}
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export function hasNativeSharePicker(): boolean {
+  const electron = getElectronFileBridge();
+  if (electron && typeof electron.pickShareFiles === 'function') return true;
+  const android = getAndroidFileBridge();
+  if (android && typeof android.pickShareFiles === 'function') return true;
+  return false;
+}
+
+export async function pickNativeShareFiles(): Promise<NativeSharedFileRef[]> {
+  const electron = getElectronFileBridge();
+  if (electron && typeof electron.pickShareFiles === 'function') {
+    try {
+      const list = await electron.pickShareFiles();
+      if (!Array.isArray(list)) return [];
+      return list.map((item) => ({
+        sharedId: item.sharedId,
+        name: item.name,
+        size: item.size,
+        mime: item.mime || 'application/octet-stream',
+        createdAt: item.createdAt || Date.now(),
+        kind: 'electron' as const,
+        exists: true,
+      }));
+    } catch {
+      return [];
+    }
+  }
+  const android = getAndroidFileBridge();
+  if (android && typeof android.pickShareFiles === 'function') {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (items: NativeSharedFileRef[]) => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('notejotter:files-picked', onPicked);
+        resolve(items);
+      };
+      const onPicked = (evt: Event) => {
+        const detail = (evt as CustomEvent).detail;
+        if (!Array.isArray(detail)) {
+          done([]);
+          return;
+        }
+        done(
+          detail
+            .filter((x: any) => x && typeof x.sharedId === 'string')
+            .map((x: any) => ({
+              sharedId: x.sharedId,
+              name: String(x.name || 'file'),
+              size: Number(x.size || 0),
+              mime: String(x.mime || 'application/octet-stream'),
+              createdAt: Number(x.createdAt || Date.now()),
+              kind: 'android' as const,
+              exists: true,
+            }))
+        );
+      };
+      window.addEventListener('notejotter:files-picked', onPicked);
+      const launched = android.pickShareFiles!();
+      if (!launched) done([]);
+    });
+  }
+  return [];
+}
+
+export async function listNativeSharedFiles(): Promise<NativeSharedFileRef[]> {
+  const electron = getElectronFileBridge();
+  if (electron && typeof electron.listSharedFiles === 'function') {
+    try {
+      const list = await electron.listSharedFiles();
+      if (!Array.isArray(list)) return [];
+      return list.map((x) => ({ ...x, kind: 'electron' as const }));
+    } catch {
+      return [];
+    }
+  }
+  const android = getAndroidFileBridge();
+  if (android && typeof android.listSharedFiles === 'function') {
+    try {
+      const raw = android.listSharedFiles();
+      const parsed = JSON.parse(raw || '[]');
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((x: any) => ({
+        sharedId: String(x.sharedId || ''),
+        name: String(x.name || 'file'),
+        size: Number(x.size || 0),
+        mime: String(x.mime || 'application/octet-stream'),
+        createdAt: Number(x.createdAt || Date.now()),
+        exists: Boolean(x.exists),
+        kind: 'android' as const,
+      }));
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export async function openNativeSharedFile(
+  sharedId: string,
+  kind: 'electron' | 'android'
+): Promise<{ ok: boolean; revealedOnly?: boolean; missing?: boolean; reason?: string }> {
+  if (kind === 'electron') {
+    const electron = getElectronFileBridge();
+    if (electron && typeof electron.openSharedFile === 'function') {
+      try {
+        return await electron.openSharedFile(sharedId);
+      } catch {
+        return { ok: false, reason: 'Could not open file' };
+      }
+    }
+  }
+  if (kind === 'android') {
+    const android = getAndroidFileBridge();
+    if (android && typeof android.openSharedFile === 'function') {
+      try {
+        return JSON.parse(android.openSharedFile(sharedId));
+      } catch {
+        return { ok: false, reason: 'Could not open file' };
+      }
+    }
+  }
+  return { ok: false, reason: 'Native open unavailable' };
+}
+
+export async function removeNativeSharedFile(
+  sharedId: string,
+  kind: 'electron' | 'android'
+): Promise<void> {
+  if (kind === 'electron') {
+    const electron = getElectronFileBridge();
+    try { await electron?.removeSharedFile?.(sharedId); } catch {}
+  } else if (kind === 'android') {
+    const android = getAndroidFileBridge();
+    try { android?.removeSharedFile?.(sharedId); } catch {}
+  }
 }
 
 function getAndroidFileBridge(): AndroidFileBridge | null {
@@ -485,6 +652,7 @@ function triggerSafeBlobDownload(chunks: Uint8Array[], fileName: string) {
 
 export class P2pFileManager {
   private localFiles = new Map<string, File>();
+  private nativeLocalFiles = new Map<string, NativeSharedFileRef>();
   private sessions = new Map<string, ActiveSession>();
   private callbacks: P2pFileManagerCallbacks;
 
@@ -500,8 +668,13 @@ export class P2pFileManager {
     this.localFiles.set(fileId, file);
   }
 
+  public registerNativeLocalFile(fileId: string, ref: NativeSharedFileRef) {
+    this.nativeLocalFiles.set(fileId, ref);
+  }
+
   public unregisterLocalFile(fileId: string) {
     this.localFiles.delete(fileId);
+    this.nativeLocalFiles.delete(fileId);
     for (const [txId, sess] of this.sessions.entries()) {
       if (sess.fileId === fileId && sess.direction === 'send' && !sess.finished) {
         this.cancelTransfer(txId);
@@ -513,8 +686,12 @@ export class P2pFileManager {
     return this.localFiles.get(fileId);
   }
 
+  public getNativeLocalFile(fileId: string): NativeSharedFileRef | undefined {
+    return this.nativeLocalFiles.get(fileId);
+  }
+
   public hasLocalFile(fileId: string): boolean {
-    return this.localFiles.has(fileId);
+    return this.localFiles.has(fileId) || this.nativeLocalFiles.has(fileId);
   }
 
   // Receiver calls this when clicking "Download" on a remote peer's offered file
@@ -917,13 +1094,15 @@ export class P2pFileManager {
     requesterDeviceId: string
   ) {
     const file = this.localFiles.get(fileId);
-    if (!file) {
+    const nativeRef = !file ? this.nativeLocalFiles.get(fileId) : undefined;
+    if (!file && !nativeRef) {
       this.callbacks.sendSignal(requesterDeviceId, transferId, {
         kind: 'unavailable',
         reason: 'File is no longer available on sender',
       });
       return;
     }
+    const totalFileSize = file ? file.size : nativeRef!.size;
 
     if (!isWebRtcSupported()) {
       this.callbacks.sendSignal(requesterDeviceId, transferId, {
@@ -960,7 +1139,7 @@ export class P2pFileManager {
         direction: 'send',
         status: 'connecting',
         transferredBytes: 0,
-        totalBytes: file.size,
+        totalBytes: totalFileSize,
         percent: 0,
         speedBps: 0,
         ...patch,
@@ -1015,7 +1194,7 @@ export class P2pFileManager {
         dc.send(
           JSON.stringify({
             kind: 'meta',
-            totalBytes: file.size,
+            totalBytes: totalFileSize,
             encrypted,
             salt,
           })
@@ -1025,7 +1204,7 @@ export class P2pFileManager {
         let lastEmit = 0;
         let offset = 0;
 
-        while (offset < file.size) {
+        while (offset < totalFileSize) {
           if (session.canceled || dc.readyState !== 'open') return;
 
           if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
@@ -1047,8 +1226,34 @@ export class P2pFileManager {
 
           if (session.canceled || dc.readyState !== 'open') return;
 
-          const slice = file.slice(offset, Math.min(offset + CHUNK_SIZE, file.size));
-          const plainBuf = await slice.arrayBuffer();
+          let plainBuf: ArrayBuffer;
+          const chunkLen = Math.min(CHUNK_SIZE, totalFileSize - offset);
+          if (file) {
+            const slice = file.slice(offset, offset + chunkLen);
+            plainBuf = await slice.arrayBuffer();
+          } else if (nativeRef && nativeRef.kind === 'electron') {
+            const electron = getElectronFileBridge();
+            const res = await electron?.readSharedFileChunk?.(nativeRef.sharedId, offset, chunkLen);
+            if (!res || !res.ok || !res.base64) {
+              this.failSession(session, res?.reason || 'File was moved or deleted on PC');
+              return;
+            }
+            plainBuf = base64ToArrayBuffer(res.base64);
+          } else if (nativeRef && nativeRef.kind === 'android') {
+            const android = getAndroidFileBridge();
+            const raw = android?.readSharedChunk?.(nativeRef.sharedId, offset, chunkLen);
+            const res = raw ? JSON.parse(raw) : null;
+            if (!res || !res.ok || !res.base64) {
+              this.failSession(session, res?.reason || 'File was moved or deleted on Android');
+              return;
+            }
+            plainBuf = base64ToArrayBuffer(res.base64);
+          } else {
+            this.failSession(session, 'File source unavailable');
+            return;
+          }
+
+          if (plainBuf.byteLength === 0) break;
           const wireBuf = aesKey ? await encryptBinaryChunk(plainBuf, aesKey) : plainBuf;
 
           if (session.canceled || dc.readyState !== 'open') return;
@@ -1056,14 +1261,14 @@ export class P2pFileManager {
 
           offset += plainBuf.byteLength;
           const now = Date.now();
-          if (now - lastEmit >= 100 || offset >= file.size) {
+          if (now - lastEmit >= 100 || offset >= totalFileSize) {
             lastEmit = now;
             const elapsedSec = Math.max((now - startTime) / 1000, 0.05);
             emit({
               status: 'transferring',
               transferredBytes: offset,
-              totalBytes: file.size,
-              percent: file.size > 0 ? Math.min(99, Math.round((offset / file.size) * 100)) : 100,
+              totalBytes: totalFileSize,
+              percent: totalFileSize > 0 ? Math.min(99, Math.round((offset / totalFileSize) * 100)) : 100,
               speedBps: Math.round(offset / elapsedSec),
             });
           }
@@ -1088,10 +1293,10 @@ export class P2pFileManager {
         const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.05);
         emit({
           status: 'done',
-          transferredBytes: file.size,
-          totalBytes: file.size,
+          transferredBytes: totalFileSize,
+          totalBytes: totalFileSize,
           percent: 100,
-          speedBps: Math.round(file.size / elapsedSec),
+          speedBps: Math.round(totalFileSize / elapsedSec),
         });
 
         // Give receiver a moment to finish draining the 'done' packet before closing
