@@ -567,12 +567,19 @@ export default function App() {
   useEffect(() => {
     const electronAPI = (window as any).electronAPI;
     if (electronAPI?.isElectron && typeof electronAPI.setThemeOverlay === 'function') {
-      electronAPI.setThemeOverlay({
-        color: activeTheme.overlayBg,
-        symbolColor: activeTheme.overlaySymbol,
-      });
+      if (isTroubleshootOpen) {
+        electronAPI.setThemeOverlay({
+          color: '#18181b',
+          symbolColor: '#f4f4f5',
+        });
+      } else {
+        electronAPI.setThemeOverlay({
+          color: activeTheme.overlayBg,
+          symbolColor: activeTheme.overlaySymbol,
+        });
+      }
     }
-  }, [activeTheme.overlayBg, activeTheme.overlaySymbol]);
+  }, [activeTheme.overlayBg, activeTheme.overlaySymbol, isTroubleshootOpen]);
 
   const [soundEnabled] = useState<boolean>(() => {
     return localStorage.getItem('clipsync_sound') !== 'false';

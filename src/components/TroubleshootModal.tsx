@@ -350,8 +350,8 @@ export const TroubleshootModal: React.FC<TroubleshootModalProps> = ({
     <div className="fixed inset-0 z-50 bg-[#121214] text-neutral-100 flex flex-col select-none animate-in fade-in duration-150">
       {/* Top Bar (respects Windows 11 native titlebar overlay when in Electron) */}
       <header
-        className={`shrink-0 h-11 px-3 border-b border-white/[0.08] bg-[#18181b] flex items-center justify-between gap-2 ${
-          isElectronApp ? 'pr-[140px]' : ''
+        className={`shrink-0 px-3 border-b border-white/[0.08] bg-[#18181b] flex items-center justify-between gap-2 ${
+          isElectronApp ? 'h-[38px] pr-[140px]' : 'h-12'
         }`}
         style={isElectronApp ? ({ WebkitAppRegion: 'drag' } as any) : undefined}
       >
