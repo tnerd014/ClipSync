@@ -84,6 +84,7 @@ public class MainActivity extends BridgeActivity {
     private final Map<String, PendingSave> pendingSaves = new ConcurrentHashMap<>();
     private final Set<String> allowedSavedUris = ConcurrentHashMap.newKeySet();
     private final Map<String, JSONObject> sharedFileMap = new ConcurrentHashMap<>();
+    private final AndroidLanHostServer lanHostServer = new AndroidLanHostServer();
     private ActivityResultLauncher<Intent> folderPickerLauncher;
     private ActivityResultLauncher<Intent> shareFilesPickerLauncher;
 
@@ -186,6 +187,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        lanHostServer.stop();
         for (String token : pendingSaves.keySet()) {
             abortInternal(token);
         }
@@ -981,6 +983,41 @@ public class MainActivity extends BridgeActivity {
     private final class NoteJotterLanBridge {
         private static final int DISCOVERY_PORT = 8433;
         private static final String DISCOVERY_PROBE = "NOTEJOTTER_DISCOVER_V1";
+
+        @JavascriptInterface
+        public String startHost() {
+            return lanHostServer.start().toString();
+        }
+
+        @JavascriptInterface
+        public boolean stopHost() {
+            lanHostServer.stop();
+            return true;
+        }
+
+        @JavascriptInterface
+        public String getHostStatus() {
+            JSONObject out = new JSONObject();
+            try {
+                out.put("running", lanHostServer.isRunning());
+                out.put("ip", lanHostServer.getLocalLanIp());
+                out.put("port", lanHostServer.getPort());
+                out.put("pin", lanHostServer.getPin());
+                out.put("hostToken", lanHostServer.getHostToken());
+                out.put("clients", lanHostServer.getRemoteClientCount());
+            } catch (Exception ignored) {}
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String regenerateHostPin() {
+            return lanHostServer.regeneratePin();
+        }
+
+        @JavascriptInterface
+        public boolean kickHostDevice(String targetDeviceId) {
+            return lanHostServer.kickDevice(targetDeviceId);
+        }
 
         @JavascriptInterface
         public String discoverHosts(int timeoutMs) {

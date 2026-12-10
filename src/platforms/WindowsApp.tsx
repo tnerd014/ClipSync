@@ -29,6 +29,7 @@ import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 import { FilesHistoryList } from '../components/FilesHistoryList';
 import { ResolvedTheme, resolveTheme } from '../utils/themes';
+import { formatNoteTimestamp } from '../utils/device';
 
 interface WindowsAppProps {
   note: NoteState;
@@ -283,14 +284,9 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
       item.device.toLowerCase().includes(historySearch.toLowerCase())
   );
 
-  const formattedDateTime = `${currentTime.toLocaleDateString('en-US', {
-    month: 'numeric',
-    day: 'numeric',
-    year: 'numeric',
-  })} ${currentTime.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-  })}`;
+  const { relativeLabel: noteRelativeDate, exactLabel: formattedDateTime } = formatNoteTimestamp(
+    note.updatedAt || currentTime.getTime()
+  );
 
   const displayLanLabel = isInternetRoom
     ? sessionId && sessionId !== 'DEFAULT'
@@ -534,7 +530,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                 className="font-serif font-semibold tracking-tight text-xs"
                 style={{ color: theme.dateAccent }}
               >
-                Today
+                {noteRelativeDate}
               </span>
               {isPinned && (
                 <span

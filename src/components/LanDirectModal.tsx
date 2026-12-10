@@ -55,6 +55,8 @@ interface LanDirectModalProps {
   cloudRelayUrl?: string;
   onStartInternetHost?: (relayUrl: string) => void;
   isConnected?: boolean;
+  isAndroidHost?: boolean;
+  onStopAndroidHost?: () => void;
 }
 
 export const LanDirectModal: React.FC<LanDirectModalProps> = ({
@@ -85,6 +87,8 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
   cloudRelayUrl = '',
   onStartInternetHost,
   isConnected = false,
+  isAndroidHost = false,
+  onStopAndroidHost,
 }) => {
   const remoteIsHttps = Boolean(
     remotePcTarget?.host && /^(https|wss):\/\//i.test(remotePcTarget.host)
@@ -105,6 +109,29 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
   const [targetInput, setTargetInput] = useState('');
   const [relayInput, setRelayInput] = useState(cloudRelayUrl);
   const [editingRelay, setEditingRelay] = useState(false);
+  const [tunnelState, setTunnelState] = useState<{
+    active: boolean;
+    starting: boolean;
+    url: string;
+    provider: string;
+    error: string;
+  }>({ active: false, starting: false, url: '', provider: '', error: '' });
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? (window as any).electronAPI : null;
+    if (!api?.isElectron || typeof api.getTunnelStatus !== 'function') return;
+    let mounted = true;
+    api.getTunnelStatus().then((st: any) => {
+      if (mounted && st) setTunnelState(st);
+    }).catch(() => {});
+    const unsub = api.onTunnelStatus?.((st: any) => {
+      if (mounted && st) setTunnelState(st);
+    });
+    return () => {
+      mounted = false;
+      if (unsub) unsub();
+    };
+  }, [isOpen]);
 
   // Join PC form state
   const [joinAddress, setJoinAddress] = useState('');
@@ -161,10 +188,12 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
   }
 
   const browserIsHttps =
-    !isElectron && typeof window !== 'undefined' && window.location.protocol === 'https:';
+    !isElectron && !isAndroidHost && typeof window !== 'undefined' && window.location.protocol === 'https:';
+  const hasActiveDirectTunnel = Boolean(isElectron && tunnelState.active && tunnelState.url);
+  const useTunnelForQr = activeTab === 'internet' && hasActiveDirectTunnel;
   const useHttps =
     activeTab === 'internet'
-      ? Boolean(remoteHttpsOrigin)
+      ? Boolean(useTunnelForQr || remoteHttpsOrigin)
       : remoteIsHttps
         ? !isElectron
         : browserIsHttps;
@@ -181,12 +210,18 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
       : 443
     : lanPort || 8432;
 
+  const effectiveOrigin = useTunnelForQr
+    ? tunnelState.url
+    : remoteHttpsOrigin || (typeof window !== 'undefined' ? window.location.origin : `https://${hostToUse}`);
+
   const displayAddress = useHttps
-    ? remoteHttpsHost || (typeof window !== 'undefined' ? window.location.host : hostToUse)
+    ? useTunnelForQr
+      ? tunnelState.url.replace(/^https?:\/\//i, '')
+      : remoteHttpsHost || (typeof window !== 'undefined' ? window.location.host : hostToUse)
     : `${hostToUse}:${portToUse}`;
 
   const qrOrigin = useHttps
-    ? remoteHttpsOrigin || (typeof window !== 'undefined' ? window.location.origin : `https://${hostToUse}`)
+    ? effectiveOrigin
     : `http://${hostToUse}:${portToUse}`;
 
   const keyFragment =
@@ -200,7 +235,7 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
 
   const showingActiveQr =
     (activeTab === 'host' && (!isElectron || !remotePcTarget)) ||
-    (activeTab === 'internet' && remoteIsHttps);
+    (activeTab === 'internet' && (remoteIsHttps || hasActiveDirectTunnel));
 
   useEffect(() => {
     if (isOpen && showingActiveQr && qrAddress) {
@@ -273,9 +308,11 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[260px] max-h-[90vh] overflow-y-auto bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl p-3.5 text-neutral-100 space-y-2.5 select-none"
+        className="w-full max-w-[260px] max-h-[90vh] flex flex-col overflow-hidden bg-[#1c1c1e]/95 backdrop-blur-xl rounded-2xl shadow-2xl text-neutral-100 select-none"
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Fixed Top Tabs */}
+        <div className="shrink-0 px-3.5 pt-3.5 pb-2">
         {/* Minimalist SwiftUI Segmented Switch: Wi-Fi | Internet | Join (Desktop) or Host | Join PC (Web) */}
         {isElectron && onStartInternetHost && onJoinRemotePc ? (
           <div className="grid grid-cols-3 p-0.5 bg-white/[0.07] rounded-xl gap-0.5">
@@ -347,7 +384,10 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
             </button>
           </div>
         ) : null}
+        </div>
 
+        {/* Scrollable Middle Body */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-3.5 pb-2.5 space-y-2.5">
         {/* Minimalist Center Title */}
         <div className="flex items-center justify-center gap-1.5">
           <span
@@ -385,64 +425,88 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
           )}
         </div>
 
-        {activeTab === 'internet' && isElectron && !remoteIsHttps ? (
-          /* One-click Internet Host launcher directly inside Windows .exe */
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (onStartInternetHost && relayInput.trim()) {
-                onStartInternetHost(relayInput.trim());
-              }
-            }}
-            className="space-y-2.5 pt-1"
-          >
+        {activeTab === 'internet' && isElectron && !remoteIsHttps && !hasActiveDirectTunnel ? (
+          /* One-click Direct PC Internet Tunnel (stays on your PC — no cloud hosting) */
+          <div className="space-y-2.5 pt-1">
             <div className="rounded-xl bg-white/[0.05] p-3 text-center space-y-1.5">
               <Globe className="w-6 h-6 text-sky-300 mx-auto" />
               <p className="text-[11px] font-medium text-neutral-100 leading-snug">
-                Sync over any network
+                Direct Internet Link
               </p>
               <p className="text-[10px] text-neutral-400 leading-snug">
-                Start a private, PIN-locked, end-to-end encrypted room so your phone can scan this QR over mobile data or another Wi-Fi.
+                Generates a temporary encrypted link straight to your PC so your phone can scan &amp; sync over mobile data — nothing hosted on a server.
               </p>
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between px-0.5 text-[10px] text-neutral-400">
-                <span>Relay server</span>
-                <button
-                  type="button"
-                  onClick={() => setEditingRelay((v) => !v)}
-                  className="hover:text-neutral-200 cursor-pointer"
-                >
-                  {editingRelay ? 'Hide' : 'Change'}
-                </button>
-              </div>
-              {editingRelay ? (
-                <input
-                  type="url"
-                  value={relayInput}
-                  onChange={(e) => setRelayInput(e.target.value)}
-                  placeholder="https://your-notejotter-url"
-                  required
-                  spellCheck={false}
-                  className="w-full px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[10px] text-white outline-none placeholder:text-neutral-500"
-                />
-              ) : (
-                <div className="px-2.5 py-1.5 bg-white/[0.05] rounded-xl font-mono text-[10px] text-neutral-300 truncate">
-                  {relayInput.replace(/^https?:\/\//i, '') || 'Not set — click Change'}
-                </div>
-              )}
-            </div>
+            {tunnelState.error && (
+              <p className="text-[10px] text-amber-300 text-center leading-snug px-1">
+                {tunnelState.error}
+              </p>
+            )}
 
             <button
-              type="submit"
-              disabled={!relayInput.trim()}
-              className="w-full py-2 rounded-xl bg-emerald-600/85 hover:bg-emerald-600 disabled:opacity-40 active:scale-[0.98] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+              type="button"
+              disabled={tunnelState.starting}
+              onClick={async () => {
+                const api = (window as any).electronAPI;
+                if (api?.startTunnel) {
+                  await api.startTunnel();
+                }
+              }}
+              className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 active:scale-[0.98] text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-all cursor-pointer"
             >
-              <Globe className="w-3.5 h-3.5" />
-              <span>Start Internet Room</span>
+              {tunnelState.starting ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Starting Link...</span>
+                </>
+              ) : (
+                <>
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Start Internet Link</span>
+                </>
+              )}
             </button>
-          </form>
+
+            {/* Optional custom relay URL for power users */}
+            <div className="pt-1 border-t border-white/[0.06] space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setEditingRelay((v) => !v)}
+                className="w-full text-[10px] text-neutral-400 hover:text-neutral-200 transition-colors cursor-pointer"
+              >
+                {editingRelay ? 'Hide custom relay' : 'Use custom relay URL instead'}
+              </button>
+              {editingRelay && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (onStartInternetHost && relayInput.trim()) {
+                      onStartInternetHost(relayInput.trim());
+                    }
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="url"
+                    value={relayInput}
+                    onChange={(e) => setRelayInput(e.target.value)}
+                    placeholder="https://your-relay-url"
+                    required
+                    spellCheck={false}
+                    className="flex-1 min-w-0 px-2.5 py-1.5 bg-white/[0.07] rounded-xl font-mono text-[10px] text-white outline-none placeholder:text-neutral-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!relayInput.trim()}
+                    className="p-1.5 rounded-xl bg-white/15 hover:bg-white/25 disabled:opacity-40 text-white cursor-pointer shrink-0"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
         ) : activeTab === 'host' && isElectron && remotePcTarget ? (
           /* Prevent showing a stale local LAN QR while Windows .exe is currently attached to a remote/internet room */
           <div className="space-y-2.5 pt-1">
@@ -713,6 +777,35 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
               </div>
             )}
 
+            {/* Stop Android Phone-to-Phone Host button */}
+            {isAndroidHost && onStopAndroidHost && (
+              <button
+                type="button"
+                onClick={onStopAndroidHost}
+                className="w-full py-1.5 px-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-[11px] font-medium text-red-300 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Stop Hosting</span>
+              </button>
+            )}
+
+            {/* Stop Direct PC Internet Tunnel button when active */}
+            {useTunnelForQr && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const api = (window as any).electronAPI;
+                  if (api?.stopTunnel) {
+                    await api.stopTunnel();
+                  }
+                }}
+                className="w-full py-1.5 px-2.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 text-[11px] font-medium text-red-300 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Stop Internet Link</span>
+              </button>
+            )}
+
             {/* Return to Local Host banner if currently viewing Host tab while joined to remote PC */}
             {remotePcTarget && onReturnToLocalHost && (
               <button
@@ -868,28 +961,31 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
             </form>
           </div>
         )}
+        </div>
 
-        {/* Bottom SwiftUI Action Buttons: Setup + Close */}
-        <div className={`grid gap-2 pt-0.5 ${onOpenTroubleshoot ? 'grid-cols-2' : 'grid-cols-1'}`}>
-          {onOpenTroubleshoot && (
+        {/* Fixed Bottom SwiftUI Action Buttons: Setup + Close (always visible without scrolling) */}
+        <div className="shrink-0 px-3.5 py-2.5 border-t border-white/[0.08] bg-[#1c1c1e]/95">
+          <div className={`grid gap-2 ${onOpenTroubleshoot ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            {onOpenTroubleshoot && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenTroubleshoot();
+                }}
+                className="py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-300 transition-all cursor-pointer"
+              >
+                Setup
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                onClose();
-                onOpenTroubleshoot();
-              }}
-              className="py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-300 transition-all cursor-pointer"
+              onClick={onClose}
+              className="py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer"
             >
-              Setup
+              Close
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="py-1.5 rounded-xl bg-white/10 hover:bg-white/15 active:scale-[0.98] text-xs font-medium text-neutral-200 transition-all cursor-pointer"
-          >
-            Close
-          </button>
+          </div>
         </div>
       </div>
     </div>

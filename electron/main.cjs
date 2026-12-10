@@ -1,6 +1,7 @@
 // Electron Main Process for Windows Sticky Notes (Serverless LAN Sync)
 // Zero cloud servers, zero cloud databases
 const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, dialog, nativeImage } = require('electron');
+const { spawn } = require('child_process');
 const path = require('path');
 const os = require('os');
 const http = require('http');
@@ -13,6 +14,8 @@ let mainWindow = null;
 let tray = null;
 let embeddedServer = null;
 let discoverySocket = null;
+let tunnelProcess = null;
+let tunnelState = { active: false, starting: false, url: '', provider: '', error: '' };
 let wss = null;
 let currentLanPort = 8432;
 const LAN_DISCOVERY_PORT = 8433;
@@ -1789,6 +1792,122 @@ function createWindow(options = {}) {
       }
     });
 
+    // Built-in PC Direct Internet Tunnel (no cloud hosting — traffic goes straight to this PC's local port)
+    const emitTunnelState = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('tunnel:status', { ...tunnelState });
+      }
+    };
+
+    const stopDirectTunnel = () => {
+      if (tunnelProcess) {
+        try { tunnelProcess.kill(); } catch {}
+        tunnelProcess = null;
+      }
+      tunnelState = { active: false, starting: false, url: '', provider: '', error: '' };
+      emitTunnelState();
+    };
+
+    ipcMain.handle('tunnel:status', () => ({ ...tunnelState }));
+
+    ipcMain.handle('tunnel:stop', () => {
+      stopDirectTunnel();
+      return { ok: true };
+    });
+
+    ipcMain.handle('tunnel:start', async () => {
+      if (tunnelState.active && tunnelState.url && tunnelProcess) {
+        return { ok: true, ...tunnelState };
+      }
+      stopDirectTunnel();
+      tunnelState = { active: false, starting: true, url: '', provider: 'localhost.run', error: '' };
+      emitTunnelState();
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          resolve(result);
+        };
+
+        const timeoutId = setTimeout(() => {
+          if (!tunnelState.active) {
+            stopDirectTunnel();
+            tunnelState.error = 'Timed out starting internet link. Check your internet connection or firewall.';
+            emitTunnelState();
+            finish({ ok: false, error: tunnelState.error });
+          }
+        }, 20000);
+
+        // Spawn Windows built-in OpenSSH reverse tunnel directly to this PC's embedded server
+        const args = [
+          '-o', 'StrictHostKeyChecking=accept-new',
+          '-o', 'ExitOnForwardFailure=yes',
+          '-o', 'ServerAliveInterval=30',
+          '-o', 'ServerAliveCountMax=3',
+          '-o', 'BatchMode=yes',
+          '-R', `80:127.0.0.1:${currentLanPort}`,
+          'nokey@localhost.run',
+        ];
+
+        let proc;
+        try {
+          proc = spawn('ssh', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (err) {
+          tunnelState = { active: false, starting: false, url: '', provider: '', error: 'OpenSSH is not available on this PC.' };
+          emitTunnelState();
+          finish({ ok: false, error: tunnelState.error });
+          return;
+        }
+
+        tunnelProcess = proc;
+
+        const handleOutput = (chunk) => {
+          const text = chunk.toString('utf8');
+          const match = text.match(/https:\/\/[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run)/);
+          if (match && !tunnelState.active) {
+            tunnelState = {
+              active: true,
+              starting: false,
+              url: match[0],
+              provider: 'localhost.run',
+              error: '',
+            };
+            emitTunnelState();
+            finish({ ok: true, ...tunnelState });
+          }
+        };
+
+        proc.stdout.on('data', handleOutput);
+        proc.stderr.on('data', handleOutput);
+
+        proc.on('error', () => {
+          if (tunnelProcess === proc) tunnelProcess = null;
+          tunnelState = { active: false, starting: false, url: '', provider: '', error: 'Could not launch OpenSSH client.' };
+          emitTunnelState();
+          finish({ ok: false, error: tunnelState.error });
+        });
+
+        proc.on('exit', () => {
+          const wasStarting = tunnelState.starting;
+          if (tunnelProcess === proc) tunnelProcess = null;
+          tunnelState = {
+            active: false,
+            starting: false,
+            url: '',
+            provider: '',
+            error: wasStarting ? 'Internet link closed before connecting (port 22 may be blocked).' : '',
+          };
+          emitTunnelState();
+          if (wasStarting) {
+            finish({ ok: false, error: tunnelState.error });
+          }
+        });
+      });
+    });
+
     // Broadcast to all connected Android devices
     ipcMain.on('lan:broadcast', (e, payload) => {
       if (!payload || typeof payload !== 'object') return;
@@ -1908,6 +2027,10 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  if (tunnelProcess) {
+    try { tunnelProcess.kill(); } catch {}
+    tunnelProcess = null;
+  }
   if (discoverySocket) {
     try { discoverySocket.close(); } catch {}
     discoverySocket = null;

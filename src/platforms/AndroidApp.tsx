@@ -8,6 +8,7 @@ import {
   Copy, 
   Check, 
   Camera, 
+  QrCode,
   ShieldCheck, 
   Search, 
   X, 
@@ -20,7 +21,7 @@ import {
   FolderOpen,
 } from 'lucide-react';
 import { NoteState, StickyColor, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
-import { triggerHaptic } from '../utils/device';
+import { triggerHaptic, formatNoteTimestamp } from '../utils/device';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
 import { FileAttachmentStrip } from '../components/FileAttachmentStrip';
 import { FilesHistoryList } from '../components/FilesHistoryList';
@@ -40,6 +41,8 @@ interface AndroidAppProps {
   onClearHistory: () => void;
   onBuzzDevices: () => void;
   onOpenScanner: () => void;
+  onOpenAndroidHost?: () => void;
+  isAndroidHosting?: boolean;
   onOpenPinModal?: () => void;
   onOpenTroubleshoot?: () => void;
   onNewNote: () => void;
@@ -69,6 +72,8 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
   onDeleteClip,
   onClearHistory,
   onOpenScanner,
+  onOpenAndroidHost,
+  isAndroidHosting = false,
   onOpenPinModal,
   onOpenTroubleshoot,
   onNewNote,
@@ -105,17 +110,10 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
     setDetectedUrls(Array.from(new Set(matches)).slice(0, 3));
   }, [note.content]);
 
-  // Format header date / time e.g. "Apr 20 12:33 PM"
-  const formattedDateTime = React.useMemo(() => {
-    const d = new Date(note.updatedAt || Date.now());
-    return d.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    });
-  }, [note.updatedAt]);
+  const { relativeLabel: noteRelativeDate, exactLabel: formattedDateTime } = React.useMemo(
+    () => formatNoteTimestamp(note.updatedAt),
+    [note.updatedAt]
+  );
 
   const handleCopy = async () => {
     if (!note.content) return;
@@ -210,10 +208,26 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           >
             <Camera className="w-3 h-3 opacity-80 stroke-[1.8] shrink-0" />
             <span>Scan</span>
-            {connectedDevices.length > 0 && (
+            {connectedDevices.length > 0 && !isAndroidHosting && (
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
             )}
           </button>
+
+          {onOpenAndroidHost && (
+            <button
+              onClick={() => {
+                triggerHaptic();
+                onOpenAndroidHost();
+              }}
+              title={isAndroidHosting ? 'Hosting Room (Tap for QR)' : 'Host Room (Phone-to-Phone)'}
+              className="flex items-center gap-1 px-2 py-1 hover:bg-black/10 active:scale-95 rounded-full text-current text-[11px] font-medium tracking-tight transition-all shrink-0 cursor-pointer"
+            >
+              <QrCode className="w-3 h-3 opacity-80 stroke-[1.8] shrink-0" />
+              {isAndroidHosting && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+              )}
+            </button>
+          )}
 
           {onOpenPinModal && (
             <button
@@ -290,7 +304,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
             className="font-serif font-semibold tracking-tight text-xs"
             style={{ color: theme.dateAccent }}
           >
-            Today
+            {noteRelativeDate}
           </span>
           <span className="font-sans text-[11px] tracking-tight" style={{ color: theme.dateMuted }}>
             {formattedDateTime}

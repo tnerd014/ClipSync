@@ -225,3 +225,46 @@ export const COLOR_SCHEMES: Record<StickyColor, ColorScheme> = {
     accent: 'text-neutral-400',
   },
 };
+
+
+export function formatNoteTimestamp(timestamp?: number): {
+  relativeLabel: string;
+  exactLabel: string;
+} {
+  const ts = timestamp && timestamp > 0 ? timestamp : Date.now();
+  const date = new Date(ts);
+  const now = new Date();
+
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDate = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDate) / (24 * 60 * 60 * 1000));
+
+  let relativeLabel: string;
+  if (diffDays <= 0) {
+    relativeLabel = 'Today';
+  } else if (diffDays === 1) {
+    relativeLabel = 'Yesterday';
+  } else if (diffDays < 7) {
+    relativeLabel = `${diffDays} days ago`;
+  } else if (diffDays < 14) {
+    const weekday = date.toLocaleDateString([], { weekday: 'long' });
+    relativeLabel = `Last ${weekday}`;
+  } else if (diffDays < 30) {
+    const weeks = Math.floor(diffDays / 7);
+    relativeLabel = `${weeks} weeks ago`;
+  } else {
+    relativeLabel = date.toLocaleDateString([], {
+      month: 'short',
+      day: 'numeric',
+      ...(date.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+    });
+  }
+
+  const exactLabel = `${date.toLocaleDateString([], {
+    month: 'short',
+    day: 'numeric',
+    ...(date.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+  })}, ${date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+
+  return { relativeLabel, exactLabel };
+}

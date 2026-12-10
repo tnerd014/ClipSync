@@ -71,10 +71,7 @@ import {
 } from './utils/updater';
 import { Bell, CheckCircle2, Loader2, QrCode } from 'lucide-react';
 
-const DEFAULT_CLOUD_RELAY_URL = (
-  (import.meta as any).env?.VITE_CLOUD_RELAY_URL ||
-  'https://ais-pre-5ga5gh2ezzkhy2wdf5imkd-637685010854.europe-west3.run.app'
-)
+const DEFAULT_CLOUD_RELAY_URL = ((import.meta as any).env?.VITE_CLOUD_RELAY_URL || '')
   .trim()
   .replace(/\/+$/, '');
 
@@ -540,6 +537,23 @@ export default function App() {
   const [isPinModalOpen, setIsPinModalOpen] = useState(false);
   const [pinErrorMessage, setPinErrorMessage] = useState<string | null>(null);
   const [isTroubleshootOpen, setIsTroubleshootOpen] = useState(false);
+  const [androidHostInfo, setAndroidHostInfo] = useState<{
+    ip: string;
+    port: number;
+    pin: string;
+    hostToken: string;
+  } | null>(null);
+  const androidHostRef = useRef<{
+    ip: string;
+    port: number;
+    pin: string;
+    hostToken: string;
+  } | null>(null);
+  useEffect(() => {
+    androidHostRef.current = androidHostInfo;
+  }, [androidHostInfo]);
+  const hasNativeAndroidHost =
+    typeof window !== 'undefined' && typeof (window as any).NoteJotterLan?.startHost === 'function';
   const [themeStyle, setThemeStyle] = useState<ThemeStyleId>(() => loadSavedThemeStyle());
   const [themeColor, setThemeColor] = useState<ThemeColorId>(() => loadSavedThemeColor());
   const activeTheme = resolveTheme(themeStyle, themeColor);
@@ -1501,8 +1515,8 @@ export default function App() {
       const isCapacitor = typeof window !== 'undefined' && Boolean((window as any).Capacitor);
       const isMobileLocal = (isCapacitor || isMobile) && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
-      // If mobile on localhost with no valid remote PC IP, ask user to pair
-      if (isMobileLocal && (!storedIp || storedIp === 'localhost' || storedIp === '127.0.0.1')) {
+      // If mobile on localhost with no valid remote PC IP (and not hosting locally), ask user to pair
+      if (!androidHostRef.current && isMobileLocal && (!storedIp || storedIp === 'localhost' || storedIp === '127.0.0.1')) {
         setNeedsPairing(true);
         setIsConnected(false);
         setConnectionFeedback({
@@ -1517,7 +1531,10 @@ export default function App() {
       const isJoiningRemotePc = Boolean(remotePcTarget && remotePcTarget.host);
       const displayTargetHost = isJoiningRemotePc && remotePcTarget ? remotePcTarget.host : targetHost;
       let wsUrl = '';
-      if (isJoiningRemotePc && remotePcTarget) {
+      if (androidHostRef.current) {
+        // Android Host Mode connects to its own embedded local WebSocket server on loopback
+        wsUrl = `ws://127.0.0.1:${androidHostRef.current.port || 8432}`;
+      } else if (isJoiningRemotePc && remotePcTarget) {
         // Windows-to-Windows (or remote relay) Client Mode
         wsUrl = buildWebSocketUrl(remotePcTarget.host, remotePcTarget.port);
       } else if (isElectron) {
@@ -1674,7 +1691,11 @@ export default function App() {
               type: 'join',
               sessionId,
               pin: pinRef.current,
-              hostToken: isElectron && !isJoiningRemotePc ? electronHostTokenRef.current : undefined,
+              hostToken: androidHostRef.current
+                ? androidHostRef.current.hostToken
+                : isElectron && !isJoiningRemotePc
+                  ? electronHostTokenRef.current
+                  : undefined,
               deviceId,
               deviceName: deviceInfo.name,
               deviceType: currentPlatform === 'android' ? 'mobile' : 'desktop',
@@ -2157,7 +2178,7 @@ export default function App() {
     const restoredNoteId = isClipObj && clipOrContent.noteId ? clipOrContent.noteId : `note-${Date.now()}`;
     const restoredFileIds = isClipObj && Array.isArray(clipOrContent.fileIds) ? clipOrContent.fileIds : [];
     const nextRev = (noteRef.current.rev || 0) + 1;
-    const now = Date.now();
+    const restoredTime = isClipObj && clipOrContent.timestamp ? clipOrContent.timestamp : Date.now();
 
     setNote((prev) => ({
       ...prev,
@@ -2165,8 +2186,8 @@ export default function App() {
       content,
       fileIds: restoredFileIds,
       rev: nextRev,
-      updatedAt: now,
-      updatedBy: deviceInfo.name,
+      updatedAt: restoredTime,
+      updatedBy: isClipObj && clipOrContent.device ? clipOrContent.device : deviceInfo.name,
     }));
     lastSavedContentRef.current = content;
 
@@ -2181,7 +2202,7 @@ export default function App() {
         rev: nextRev,
         deviceId,
         deviceName: deviceInfo.name,
-        updatedAt: now,
+        updatedAt: restoredTime,
       };
       if (!remotePcTargetRef.current && (window as any).electronAPI?.broadcast) {
         (window as any).electronAPI.broadcast(payload);
@@ -2298,7 +2319,16 @@ export default function App() {
   };
 
   const handleRegeneratePin = async () => {
-    if (!remotePcTarget && (window as any).electronAPI?.regeneratePin) {
+    if (androidHostRef.current && (window as any).NoteJotterLan?.regenerateHostPin) {
+      const newPin = String((window as any).NoteJotterLan.regenerateHostPin() || '').trim();
+      if (newPin) {
+        pinRef.current = newPin;
+        setPin(newPin);
+        safeStorageSet('clipsync_pin', newPin);
+        setAndroidHostInfo((prev) => (prev ? { ...prev, pin: newPin } : prev));
+        showToast(`New PIN: ${newPin}`, 'success');
+      }
+    } else if (!remotePcTarget && (window as any).electronAPI?.regeneratePin) {
       const newPin = await (window as any).electronAPI.regeneratePin();
       if (newPin) {
         pinRef.current = newPin;
@@ -2317,6 +2347,55 @@ export default function App() {
       showToast(`New PIN: ${newPin}`, 'success');
     }
   };
+
+  const handleOpenAndroidHost = useCallback(() => {
+    const bridge = (window as any).NoteJotterLan;
+    if (!bridge || typeof bridge.startHost !== 'function') return;
+    if (androidHostRef.current) {
+      setIsLanModalOpen(true);
+      return;
+    }
+    try {
+      const res = JSON.parse(bridge.startHost() || '{}');
+      if (!res?.ok) {
+        showToast(res?.reason || 'Could not start Android host', 'info');
+        return;
+      }
+      const nextHost = {
+        ip: String(res.ip || '127.0.0.1'),
+        port: Number(res.port || 8432),
+        pin: String(res.pin || pinRef.current),
+        hostToken: String(res.hostToken || ''),
+      };
+      androidHostRef.current = nextHost;
+      setAndroidHostInfo(nextHost);
+      setRemotePcTarget(null);
+      localStorage.removeItem('clipsync_remote_target');
+      setSessionId('DEFAULT');
+      safeStorageSet('clipsync_room', 'DEFAULT');
+      setLanIp(nextHost.ip);
+      setLanPort(nextHost.port);
+      pinRef.current = nextHost.pin;
+      setPin(nextHost.pin);
+      suppressReconnectRef.current = false;
+      setWsRetryTrigger((n) => n + 1);
+      setIsLanModalOpen(true);
+      showToast(`Hosting on ${nextHost.ip}:${nextHost.port}`, 'success');
+    } catch {
+      showToast('Could not start Android host', 'info');
+    }
+  }, [showToast]);
+
+  const handleStopAndroidHost = useCallback(() => {
+    const bridge = (window as any).NoteJotterLan;
+    try { bridge?.stopHost?.(); } catch {}
+    androidHostRef.current = null;
+    setAndroidHostInfo(null);
+    setIsLanModalOpen(false);
+    setConnectedDevices([]);
+    setWsRetryTrigger((n) => n + 1);
+    showToast('Stopped Android Host', 'info');
+  }, [showToast]);
 
   // E2EE Management
   const handleToggleE2ee = () => {
@@ -2892,6 +2971,8 @@ export default function App() {
           onClearHistory={handleClearHistory}
           onBuzzDevices={handleBuzzDevices}
           onOpenScanner={() => setIsScannerOpen(true)}
+          onOpenAndroidHost={hasNativeAndroidHost ? handleOpenAndroidHost : undefined}
+          isAndroidHosting={Boolean(androidHostInfo)}
           onOpenPinModal={() => setIsPinModalOpen(true)}
           onOpenTroubleshoot={() => setIsTroubleshootOpen(true)}
           onNewNote={handleNewNote}
@@ -2944,6 +3025,8 @@ export default function App() {
         remotePcTarget={remotePcTarget}
         onJoinRemotePc={handleJoinRemotePc}
         onReturnToLocalHost={handleReturnToLocalHost}
+        isAndroidHost={Boolean(androidHostInfo)}
+        onStopAndroidHost={androidHostInfo ? handleStopAndroidHost : undefined}
       />
 
       {/* Android: Camera scanner with live scan & connection feedback */}

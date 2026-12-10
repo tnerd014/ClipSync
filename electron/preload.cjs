@@ -63,5 +63,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openSharedFile: (sharedId) => ipcRenderer.invoke('files:open-shared', sharedId),
   removeSharedFile: (sharedId) => ipcRenderer.invoke('files:remove-shared', sharedId),
   startFileDrag: (ref) => ipcRenderer.send('files:start-drag', ref),
+  startTunnel: () => ipcRenderer.invoke('tunnel:start'),
+  stopTunnel: () => ipcRenderer.invoke('tunnel:stop'),
+  getTunnelStatus: () => ipcRenderer.invoke('tunnel:status'),
+  onTunnelStatus: (callback) => {
+    const handler = (event, data) => callback(data);
+    ipcRenderer.on('tunnel:status', handler);
+    return () => ipcRenderer.removeListener('tunnel:status', handler);
+  },
 });
 
