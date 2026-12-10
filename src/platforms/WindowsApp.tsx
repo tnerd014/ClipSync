@@ -8,7 +8,8 @@ import {
   QrCode,
   Copy,
   Check,
-  Clipboard,
+  ScanText,
+  Loader2,
   Minus,
   Square,
   X,
@@ -23,6 +24,7 @@ import {
   Settings,
   FileText,
   FolderOpen,
+  Keyboard,
 } from 'lucide-react';
 import { NoteState, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { ClearHistoryModal } from '../components/ClearHistoryModal';
@@ -66,6 +68,10 @@ interface WindowsAppProps {
   onCancelTransfer?: (transferId: string) => void;
   isInternetRoom?: boolean;
   theme?: ResolvedTheme;
+  liveTypeEnabled?: boolean;
+  onToggleLiveType?: () => void;
+  onScanText?: () => void;
+  isScanningText?: boolean;
 }
 
 export const WindowsApp: React.FC<WindowsAppProps> = ({
@@ -97,10 +103,13 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   onCancelTransfer,
   isInternetRoom = false,
   theme: themeProp,
+  liveTypeEnabled = false,
+  onToggleLiveType,
+  onScanText,
+  isScanningText = false,
 }) => {
   const theme = themeProp || resolveTheme('notepad', 'default');
   const [copied, setCopied] = useState(false);
-  const [pasted, setPasted] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [historyTab, setHistoryTab] = useState<'notes' | 'files'>('notes');
   const [historySearch, setHistorySearch] = useState('');
@@ -109,6 +118,7 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
   const [isClearModalOpen, setIsClearModalOpen] = useState(false);
   const [isClearNoteModalOpen, setIsClearNoteModalOpen] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [isLiveTypePanelOpen, setIsLiveTypePanelOpen] = useState(false);
 
   // Desktop Sticky Note Widget States (Always on Top & Mini Widget Mode)
   const initialWidget =
@@ -127,6 +137,15 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
     const timer = setInterval(() => setCurrentTime(new Date()), 30000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!isLiveTypePanelOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsLiveTypePanelOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLiveTypePanelOpen]);
 
   // Listen for native Electron Always-on-Top / Widget state changes (e.g. from system tray)
   useEffect(() => {
@@ -168,27 +187,6 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
       document.body.removeChild(el);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    }
-  };
-
-  const handlePaste = async () => {
-    try {
-      let text = '';
-      if ((window as any).electronAPI?.readClipboard) {
-        text = await (window as any).electronAPI.readClipboard();
-      } else {
-        text = await navigator.clipboard.readText();
-      }
-      if (text) {
-        const nextContent = note.content
-          ? `${note.content}${note.content.endsWith('\n') ? '' : '\n'}${text}`
-          : text;
-        onTextChange(nextContent);
-        setPasted(true);
-        setTimeout(() => setPasted(false), 1500);
-      }
-    } catch (err) {
-      console.error('Clipboard read error:', err);
     }
   };
 
@@ -394,6 +392,26 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
               <Plus className="w-3.5 h-3.5 stroke-[2]" />
             </button>
 
+            {onToggleLiveType && (
+              <button
+                onClick={() => setIsLiveTypePanelOpen((prev) => !prev)}
+                title={
+                  liveTypeEnabled
+                    ? 'Live Type ON — click to manage'
+                    : 'Live Type to Cursor — type from phone into any PC app'
+                }
+                className={`w-6 h-6 rounded-full transition-all cursor-pointer flex items-center justify-center active:scale-95 ${
+                  liveTypeEnabled
+                    ? 'bg-emerald-500/25 text-emerald-400'
+                    : isLiveTypePanelOpen
+                      ? 'bg-black/15 text-current opacity-100'
+                      : 'text-current opacity-75 hover:opacity-100 hover:bg-black/10'
+                }`}
+              >
+                <Keyboard className="w-3 h-3 stroke-[1.9]" />
+              </button>
+            )}
+
             <button
               onClick={handleTogglePin}
               title={isPinned ? 'Unpin' : 'Pin on Top'}
@@ -540,6 +558,16 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
                   <Pin className="w-2.5 h-2.5 rotate-45" />
                   <span>Pinned</span>
                 </span>
+              )}
+              {liveTypeEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setIsLiveTypePanelOpen(true)}
+                  className="flex items-center gap-1 text-[10px] font-semibold text-emerald-600 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 py-0.5 rounded-full transition-colors cursor-pointer"
+                >
+                  <Keyboard className="w-2.5 h-2.5" />
+                  <span>Live Type</span>
+                </button>
               )}
             </div>
             <span className="font-sans text-[11px] tracking-tight" style={{ color: theme.dateMuted }}>
@@ -689,13 +717,21 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             <ChevronRight className="w-4 h-4 stroke-[1.8]" />
           </button>
 
-          <button
-            onClick={handlePaste}
-            title="Paste"
-            className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
-          >
-            {pasted ? <Check className="w-3.5 h-3.5 text-emerald-700 stroke-[2.2]" /> : <Clipboard className="w-3.5 h-3.5 stroke-[1.8]" />}
-          </button>
+          {onScanText && (
+            <button
+              type="button"
+              onClick={onScanText}
+              disabled={isScanningText}
+              title={isScanningText ? 'Extracting text...' : 'Extract text from image (OCR)'}
+              className="w-7 h-7 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 disabled:opacity-50 transition-all cursor-pointer"
+            >
+              {isScanningText ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin stroke-[2]" />
+              ) : (
+                <ScanText className="w-3.5 h-3.5 stroke-[1.8]" />
+              )}
+            </button>
+          )}
 
           {onAttachFiles && (
             <button
@@ -912,6 +948,82 @@ export const WindowsApp: React.FC<WindowsAppProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Live Type to Cursor Popover (Minimalist Toggle + Guide) */}
+      {isLiveTypePanelOpen && onToggleLiveType && (
+        <>
+          <div
+            className="fixed inset-0 z-40"
+            onClick={() => setIsLiveTypePanelOpen(false)}
+          />
+          <div
+            className="fixed top-[42px] right-2.5 w-[244px] max-w-[calc(100vw-20px)] z-50 bg-[#161618]/95 backdrop-blur-2xl border border-white/[0.08] rounded-2xl shadow-[0_16px_40px_-10px_rgba(0,0,0,0.75)] p-3.5 text-zinc-100 select-none animate-in fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header + Inline Pill Switch */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Keyboard
+                  className={`w-3.5 h-3.5 shrink-0 transition-colors ${
+                    liveTypeEnabled ? 'text-emerald-400' : 'text-zinc-400'
+                  }`}
+                />
+                <span className="text-[12px] font-medium tracking-[-0.01em] text-zinc-100 truncate">
+                  Live Type
+                </span>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={liveTypeEnabled}
+                onClick={onToggleLiveType}
+                className={`relative inline-flex h-[20px] w-[36px] shrink-0 items-center rounded-full transition-colors duration-200 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-white/25 ${
+                  liveTypeEnabled ? 'bg-emerald-500' : 'bg-white/[0.12] hover:bg-white/[0.18]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-[14px] w-[14px] transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                    liveTypeEnabled ? 'translate-x-[19px]' : 'translate-x-[3px]'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="my-3 h-px bg-white/[0.06]" />
+
+            {/* Clean 3-Step Guide */}
+            <ol className="space-y-2 text-[11px] leading-[1.35] text-zinc-400">
+              <li className="flex items-baseline gap-2">
+                <span className="text-[10px] font-mono text-zinc-500 shrink-0">01</span>
+                <span>Switch <span className="text-zinc-200">Live Type</span> on above</span>
+              </li>
+              <li className="flex items-baseline gap-2">
+                <span className="text-[10px] font-mono text-zinc-500 shrink-0">02</span>
+                <span>Click into <span className="text-zinc-200">Word</span> or any text box</span>
+              </li>
+              <li className="flex items-baseline gap-2">
+                <span className="text-[10px] font-mono text-zinc-500 shrink-0">03</span>
+                <span>Type or dictate from your phone</span>
+              </li>
+            </ol>
+
+            {/* Quiet Status Footer */}
+            <div className="mt-3 pt-2.5 border-t border-white/[0.05] flex items-center gap-1.5 text-[10px] text-zinc-500">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  liveTypeEnabled ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'
+                }`}
+              />
+              <span className="truncate">
+                {liveTypeEnabled
+                  ? 'Active — click any PC app to type'
+                  : 'Auto-pauses inside NoteJotter'}
+              </span>
+            </div>
+          </div>
+        </>
       )}
 
       {/* Confirmation Modal */}

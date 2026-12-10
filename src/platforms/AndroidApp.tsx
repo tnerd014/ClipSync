@@ -19,6 +19,7 @@ import {
   Paperclip,
   FileText,
   FolderOpen,
+  ScanText,
 } from 'lucide-react';
 import { NoteState, StickyColor, ClipItem, ConnectedDevice, SharedFileOffer, FileTransferProgress, SavedFileRecord } from '../types';
 import { triggerHaptic, formatNoteTimestamp } from '../utils/device';
@@ -59,6 +60,7 @@ interface AndroidAppProps {
   onRemoveFile?: (fileId: string) => void;
   onCancelTransfer?: (transferId: string) => void;
   theme?: ResolvedTheme;
+  onOpenOcrScanner?: () => void;
 }
 
 export const AndroidApp: React.FC<AndroidAppProps> = ({
@@ -90,6 +92,7 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
   onRemoveFile,
   onCancelTransfer,
   theme: themeProp,
+  onOpenOcrScanner,
 }) => {
   const theme = themeProp || resolveTheme('notepad', 'default');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -445,6 +448,20 @@ export const AndroidApp: React.FC<AndroidAppProps> = ({
           >
             <ChevronRight className="w-5 h-5 stroke-[1.8]" />
           </button>
+
+          {onOpenOcrScanner && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic();
+                onOpenOcrScanner();
+              }}
+              title="Scan text with camera (OCR)"
+              className="w-8 h-8 flex items-center justify-center rounded-full text-current hover:bg-black/[0.08] active:scale-90 transition-all cursor-pointer"
+            >
+              <ScanText className="w-[18px] h-[18px] stroke-[1.8]" />
+            </button>
+          )}
 
           {onAttachFiles && (
             <button

@@ -44,6 +44,7 @@ import { AndroidApp } from './platforms/AndroidApp';
 import { WindowsApp } from './platforms/WindowsApp';
 import { LanDirectModal } from './components/LanDirectModal';
 import { QrScannerModal } from './components/QrScannerModal';
+import { OcrScannerModal } from './components/OcrScannerModal';
 import { PermissionsModal } from './components/PermissionsModal';
 import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
 import { UpdateModal } from './components/UpdateModal';
@@ -556,7 +557,78 @@ export default function App() {
     typeof window !== 'undefined' && typeof (window as any).NoteJotterLan?.startHost === 'function';
   const [themeStyle, setThemeStyle] = useState<ThemeStyleId>(() => loadSavedThemeStyle());
   const [themeColor, setThemeColor] = useState<ThemeColorId>(() => loadSavedThemeColor());
+  const [liveTypeEnabled, setLiveTypeEnabled] = useState(false);
+  const [isOcrScannerOpen, setIsOcrScannerOpen] = useState(false);
+  const [isScanningOcr, setIsScanningOcr] = useState(false);
+  const liveTypeEnabledRef = useRef(false);
+  const liveTypeBaselineRef = useRef('');
+  const liveTypeNoteIdRef = useRef('');
+  const lastLiveTypedRevRef = useRef(0);
   const activeTheme = resolveTheme(themeStyle, themeColor);
+
+  const dispatchLiveTypeDelta = useCallback(
+    (nextTextRaw: string, incomingRev?: number, incomingNoteId?: string) => {
+      const electronAPI = (window as any).electronAPI;
+      const nextText = nextTextRaw.replace(/\r\n/g, '\n');
+      const cleanNoteId = typeof incomingNoteId === 'string' && incomingNoteId.trim() ? incomingNoteId.trim() : '';
+
+      if (!liveTypeEnabledRef.current || !electronAPI?.sendLiveTypeDelta) {
+        liveTypeBaselineRef.current = nextText;
+        if (cleanNoteId) liveTypeNoteIdRef.current = cleanNoteId;
+        return;
+      }
+      if (incomingRev && incomingRev === lastLiveTypedRevRef.current) return;
+
+      // Note switch (New Note / Restore from History) → reset baseline silently without deleting in Word
+      if (cleanNoteId && liveTypeNoteIdRef.current && cleanNoteId !== liveTypeNoteIdRef.current) {
+        liveTypeNoteIdRef.current = cleanNoteId;
+        liveTypeBaselineRef.current = nextText;
+        if (incomingRev) lastLiveTypedRevRef.current = incomingRev;
+        return;
+      }
+      if (cleanNoteId) liveTypeNoteIdRef.current = cleanNoteId;
+
+      const prevText = liveTypeBaselineRef.current;
+      liveTypeBaselineRef.current = nextText;
+      if (incomingRev) lastLiveTypedRevRef.current = incomingRev;
+      if (prevText === nextText) return;
+
+      // Split by Unicode code points so emojis count as 1 backspace instead of 2
+      const prevChars = Array.from(prevText);
+      const nextChars = Array.from(nextText);
+
+      let p = 0;
+      const minLen = Math.min(prevChars.length, nextChars.length);
+      while (p < minLen && prevChars[p] === nextChars[p]) {
+        p++;
+      }
+
+      let s = 0;
+      while (
+        s < prevChars.length - p &&
+        s < nextChars.length - p &&
+        prevChars[prevChars.length - 1 - s] === nextChars[nextChars.length - 1 - s]
+      ) {
+        s++;
+      }
+
+      const deletedCount = prevChars.length - p - s;
+      const insertText = nextChars.slice(p, nextChars.length - s).join('');
+
+      if (deletedCount === 0 && !insertText) return;
+
+      // Normal end-of-note typing/deleting/dictation (s === 0) or nearby typo/autocorrect fix (s <= 24)
+      if (s <= 24 && deletedCount <= 160) {
+        electronAPI.sendLiveTypeDelta({
+          leftSteps: s,
+          backspaces: deletedCount,
+          insertText,
+          rightSteps: s,
+        });
+      }
+    },
+    []
+  );
 
   const handleChangeTheme = useCallback((nextStyle: ThemeStyleId, nextColor: ThemeColorId) => {
     setThemeStyle(nextStyle);
@@ -569,12 +641,12 @@ export default function App() {
     if (electronAPI?.isElectron && typeof electronAPI.setThemeOverlay === 'function') {
       if (isTroubleshootOpen) {
         electronAPI.setThemeOverlay({
-          color: '#18181b',
+          color: '#00000000',
           symbolColor: '#f4f4f5',
         });
       } else {
         electronAPI.setThemeOverlay({
-          color: activeTheme.overlayBg,
+          color: '#00000000',
           symbolColor: activeTheme.overlaySymbol,
         });
       }
@@ -746,6 +818,24 @@ export default function App() {
       setStatusToast((prev) => (prev?.message === message ? null : prev));
     }, 2500);
   }, []);
+
+  const handleToggleLiveType = useCallback(async () => {
+    const electronAPI = (window as any).electronAPI;
+    if (!electronAPI?.setLiveTypeEnabled) return;
+    const next = !liveTypeEnabledRef.current;
+    const confirmed = Boolean(await electronAPI.setLiveTypeEnabled(next));
+    liveTypeEnabledRef.current = confirmed;
+    setLiveTypeEnabled(confirmed);
+    liveTypeBaselineRef.current = (noteRef.current.content || '').replace(/\r\n/g, '\n');
+    liveTypeNoteIdRef.current = noteRef.current.id || '';
+    lastLiveTypedRevRef.current = noteRef.current.rev || 0;
+    showToast(
+      confirmed
+        ? 'Live Type ON — click MS Word or any app and type on your phone'
+        : 'Live Type OFF',
+      confirmed ? 'success' : 'info'
+    );
+  }, [showToast]);
 
   const decryptFileOffers = useCallback(
     async (rawFiles: any[]): Promise<SharedFileOffer[]> => {
@@ -1441,6 +1531,7 @@ export default function App() {
             return;
           }
 
+          dispatchLiveTypeDelta(res.text, data.rev, typeof data.noteId === 'string' ? data.noteId : undefined);
           setNote((prev) => {
             if (data.rev && prev.rev && data.rev < prev.rev) {
               return prev; // reject stale packet
@@ -1910,6 +2001,7 @@ export default function App() {
                 };
               });
 
+              dispatchLiveTypeDelta(dec.text, msg.rev, typeof msg.noteId === 'string' ? msg.noteId : undefined);
               lastSavedContentRef.current = dec.text;
               setRemoteTypingDevice(msg.updatedBy || 'Remote Device');
               if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
@@ -2079,6 +2171,7 @@ export default function App() {
 
   // Live Instant Typing Sync with monotonic revision bump & optional AES-256-GCM E2EE
   const handleTextChange = (newContent: string) => {
+    liveTypeBaselineRef.current = newContent.replace(/\r\n/g, '\n');
     const nextRev = (note.rev || 0) + 1;
     const now = Date.now();
 
@@ -2115,6 +2208,37 @@ export default function App() {
         wsRef.current.send(JSON.stringify(payload));
       }
     }, 50);
+  };
+
+  const appendExtractedOcrText = (extracted: string) => {
+    const clean = (extracted || '').trim();
+    if (!clean) {
+      showToast('No readable text found in image', 'info');
+      return;
+    }
+    const cur = noteRef.current.content || '';
+    const nextContent = cur ? `${cur}${cur.endsWith('\n') ? '' : '\n'}${clean}` : clean;
+    handleTextChange(nextContent);
+    showToast('Extracted text into note', 'success');
+  };
+
+  const handleDesktopOcr = async () => {
+    const electronAPI = (window as any).electronAPI;
+    if (!electronAPI?.pickImageAndOcr || isScanningOcr) return;
+    setIsScanningOcr(true);
+    try {
+      const res = await electronAPI.pickImageAndOcr();
+      if (res?.canceled) return;
+      if (!res?.ok) {
+        showToast(res?.error || 'Could not extract text', 'info');
+        return;
+      }
+      appendExtractedOcrText(String(res.text || ''));
+    } catch {
+      showToast('OCR failed', 'info');
+    } finally {
+      setIsScanningOcr(false);
+    }
   };
 
   const handleColorChange = (newColor: StickyColor) => {
@@ -2197,6 +2321,8 @@ export default function App() {
       updatedBy: isClipObj && clipOrContent.device ? clipOrContent.device : deviceInfo.name,
     }));
     lastSavedContentRef.current = content;
+    liveTypeBaselineRef.current = content.replace(/\r\n/g, '\n');
+    liveTypeNoteIdRef.current = restoredNoteId;
 
     encryptForWire(content).then((wireContent) => {
       if (wireContent === null) return;
@@ -2294,6 +2420,8 @@ export default function App() {
     };
     setNote(freshNote);
     lastSavedContentRef.current = '';
+    liveTypeBaselineRef.current = '';
+    liveTypeNoteIdRef.current = freshNote.id;
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
@@ -2961,6 +3089,10 @@ export default function App() {
           onRemoveFile={handleRemoveFile}
           onCancelTransfer={handleCancelTransfer}
           theme={activeTheme}
+          liveTypeEnabled={liveTypeEnabled}
+          onToggleLiveType={isElectron ? handleToggleLiveType : undefined}
+          onScanText={isElectron ? handleDesktopOcr : undefined}
+          isScanningText={isScanningOcr}
         />
       ) : (
         /* Android App (Mobile Notepad / Legal Pad) */
@@ -2996,6 +3128,7 @@ export default function App() {
           onRemoveFile={handleRemoveFile}
           onCancelTransfer={handleCancelTransfer}
           theme={activeTheme}
+          onOpenOcrScanner={() => setIsOcrScannerOpen(true)}
         />
       )}
 
@@ -3136,6 +3269,13 @@ export default function App() {
       <PrivacyPolicyModal
         isOpen={isPrivacyOpen}
         onClose={() => setIsPrivacyOpen(false)}
+      />
+
+      {/* Android: Full-screen Camera Text Scanner (Offline ML Kit OCR) */}
+      <OcrScannerModal
+        isOpen={isOcrScannerOpen}
+        onClose={() => setIsOcrScannerOpen(false)}
+        onTextExtracted={appendExtractedOcrText}
       />
 
       {/* GitHub Releases Update Alert Modal (Windows PC & direct GitHub APK only) */}

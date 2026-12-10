@@ -10,6 +10,8 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -27,6 +29,10 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.TextRecognition;
+import com.google.mlkit.vision.text.TextRecognizer;
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -1095,5 +1101,80 @@ public class MainActivity extends BridgeActivity {
             }
             return results.toString();
         }
+
+        @JavascriptInterface
+        public void recognizeTextBase64(String requestId, String base64Data) {
+            final String safeReqId = requestId == null ? "" : requestId.trim();
+            if (base64Data == null || base64Data.isEmpty()) {
+                dispatchOcrResult(safeReqId, false, "", "Empty image");
+                return;
+            }
+            if (base64Data.length() > 10 * 1024 * 1024) {
+                dispatchOcrResult(safeReqId, false, "", "Image too large");
+                return;
+            }
+            try {
+                String clean = base64Data;
+                int commaIdx = clean.indexOf(',');
+                if (commaIdx >= 0) {
+                    clean = clean.substring(commaIdx + 1);
+                }
+                byte[] decoded = Base64.decode(clean, Base64.DEFAULT);
+                Bitmap bitmap = BitmapFactory.decodeByteArray(decoded, 0, decoded.length);
+                if (bitmap == null) {
+                    dispatchOcrResult(safeReqId, false, "", "Could not decode image");
+                    return;
+                }
+                InputImage image = InputImage.fromBitmap(bitmap, 0);
+                TextRecognizer recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+                recognizer
+                    .process(image)
+                    .addOnSuccessListener(visionText -> {
+                        try {
+                            String extracted = visionText != null && visionText.getText() != null
+                                ? visionText.getText().trim()
+                                : "";
+                            dispatchOcrResult(safeReqId, true, extracted, "");
+                        } finally {
+                            try { recognizer.close(); } catch (Exception ignored) {}
+                            try { bitmap.recycle(); } catch (Exception ignored) {}
+                        }
+                    })
+                    .addOnFailureListener(err -> {
+                        try {
+                            String msg = err != null && err.getMessage() != null
+                                ? err.getMessage()
+                                : "Text recognition failed";
+                            dispatchOcrResult(safeReqId, false, "", msg);
+                        } finally {
+                            try { recognizer.close(); } catch (Exception ignored) {}
+                            try { bitmap.recycle(); } catch (Exception ignored) {}
+                        }
+                    });
+            } catch (Throwable t) {
+                dispatchOcrResult(safeReqId, false, "", "OCR failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private void dispatchOcrResult(String requestId, boolean ok, String text, String error) {
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("requestId", requestId);
+            payload.put("ok", ok);
+            payload.put("text", text == null ? "" : text);
+            payload.put("error", error == null ? "" : error);
+            final String js =
+                "window.dispatchEvent(new CustomEvent('notejotter:ocr-result', { detail: " +
+                payload.toString() +
+                " }));";
+            runOnUiThread(() -> {
+                try {
+                    if (getBridge() != null && getBridge().getWebView() != null) {
+                        getBridge().getWebView().evaluateJavascript(js, null);
+                    }
+                } catch (Exception ignored) {}
+            });
+        } catch (Exception ignored) {}
     }
 }

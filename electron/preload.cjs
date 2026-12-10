@@ -71,5 +71,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('tunnel:status', handler);
     return () => ipcRenderer.removeListener('tunnel:status', handler);
   },
+  setLiveTypeEnabled: (flag) => ipcRenderer.invoke('livetype:set-enabled', flag),
+  getLiveTypeEnabled: () => ipcRenderer.invoke('livetype:get-enabled'),
+  sendLiveTypeDelta: (delta) => ipcRenderer.send('livetype:delta', delta),
+  pickImageAndOcr: () => ipcRenderer.invoke('ocr:pick-and-extract'),
+  downloadAppUpdate: (opts) => ipcRenderer.invoke('update:download', opts),
+  cancelAppUpdate: () => ipcRenderer.invoke('update:cancel'),
+  installAppUpdateAndRestart: () => ipcRenderer.invoke('update:install-and-restart'),
+  getAppUpdateStatus: () => ipcRenderer.invoke('update:get-status'),
+  onAppUpdateProgress: (callback) => {
+    const handler = (event, data) => callback(data);
+    ipcRenderer.on('update:progress', handler);
+    return () => ipcRenderer.removeListener('update:progress', handler);
+  },
 });
 

@@ -1,10 +1,11 @@
 // Electron Main Process for Windows Sticky Notes (Serverless LAN Sync)
 // Zero cloud servers, zero cloud databases
-const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, dialog, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, globalShortcut, screen, shell, dialog, nativeImage, clipboard } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const os = require('os');
 const http = require('http');
+const https = require('https');
 const dgram = require('dgram');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -16,6 +17,21 @@ let embeddedServer = null;
 let discoverySocket = null;
 let tunnelProcess = null;
 let tunnelState = { active: false, starting: false, url: '', provider: '', error: '' };
+let liveTypeEnabled = false;
+let liveTypeHelper = null;
+let liveTypeQueue = Promise.resolve();
+let activeUpdateReq = null;
+let activeUpdatePartPath = '';
+let downloadedUpdatePath = '';
+let downloadedUpdateVersion = '';
+let updateProgressState = {
+  state: 'idle',
+  version: '',
+  percent: 0,
+  receivedBytes: 0,
+  totalBytes: 0,
+  error: '',
+};
 let wss = null;
 let currentLanPort = 8432;
 const LAN_DISCOVERY_PORT = 8433;
@@ -1164,7 +1180,7 @@ function startEmbeddedLanServer() {
 let isSwappingWindow = false;
 let ipcRegistered = false;
 let currentIsWidgetMode = false;
-let lastOverlayOpts = { color: '#34180d', symbolColor: '#faf3e0', height: 38 };
+let lastOverlayOpts = { color: '#00000000', symbolColor: '#faf3e0', height: 38 };
 
 function createWindow(options = {}) {
   const isWidget = Boolean(options.isWidget);
@@ -1202,12 +1218,35 @@ function createWindow(options = {}) {
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
+      devTools: !app.isPackaged,
     },
   };
+
+  if (app.isPackaged) {
+    Menu.setApplicationMenu(null);
+  }
 
   const nextWindow = new BrowserWindow(windowConfig);
   const previousWindow = mainWindow;
   mainWindow = nextWindow;
+
+  // Lock down DevTools / Console completely in installed production builds
+  if (app.isPackaged) {
+    nextWindow.webContents.on('before-input-event', (event, input) => {
+      const key = String(input.key || '').toLowerCase();
+      const ctrlOrMeta = Boolean(input.control || input.meta);
+      if (
+        key === 'f12' ||
+        (ctrlOrMeta && input.shift && (key === 'i' || key === 'j' || key === 'c')) ||
+        (ctrlOrMeta && key === 'u')
+      ) {
+        event.preventDefault();
+      }
+    });
+    nextWindow.webContents.on('devtools-opened', () => {
+      try { nextWindow.webContents.closeDevTools(); } catch {}
+    });
+  }
 
   // Guard against untrusted popup windows or frame navigation: open http(s) links in user's browser
   const openSafeExternal = (rawUrl) => {
@@ -1353,9 +1392,9 @@ function createWindow(options = {}) {
     });
 
     ipcMain.on('window:set-theme-overlay', (e, opts) => {
-      if (opts && typeof opts.color === 'string' && typeof opts.symbolColor === 'string') {
+      if (opts && typeof opts.symbolColor === 'string') {
         lastOverlayOpts = {
-          color: opts.color,
+          color: typeof opts.color === 'string' && opts.color ? opts.color : '#00000000',
           symbolColor: opts.symbolColor,
           height: 38,
         };
@@ -1436,22 +1475,286 @@ function createWindow(options = {}) {
       return app.getVersion();
     });
 
+    const TRUSTED_UPDATE_HOSTS = new Set([
+      'github.com',
+      'objects.githubusercontent.com',
+      'release-assets.githubusercontent.com',
+      'github-releases.githubusercontent.com',
+    ]);
+
+    function isTrustedUpdateUrl(rawUrl) {
+      try {
+        const parsed = new URL(String(rawUrl || ''));
+        return parsed.protocol === 'https:' && TRUSTED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+      } catch {
+        return false;
+      }
+    }
+
+    function emitUpdateProgress(patch) {
+      updateProgressState = { ...updateProgressState, ...patch };
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('update:progress', updateProgressState);
+      }
+    }
+
+    function cancelActiveUpdateDownload() {
+      if (activeUpdateReq) {
+        try { activeUpdateReq.destroy(); } catch {}
+        activeUpdateReq = null;
+      }
+      if (activeUpdatePartPath) {
+        try {
+          if (fs.existsSync(activeUpdatePartPath)) fs.unlinkSync(activeUpdatePartPath);
+        } catch {}
+        activeUpdatePartPath = '';
+      }
+    }
+
     ipcMain.handle('app:open-external', async (e, rawUrl) => {
       try {
         const parsed = new URL(String(rawUrl || ''));
-        const allowedHosts = new Set([
-          'github.com',
-          'objects.githubusercontent.com',
-          'release-assets.githubusercontent.com',
-          'github-releases.githubusercontent.com',
-        ]);
-        if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname.toLowerCase())) {
+        if (!isTrustedUpdateUrl(parsed.toString())) {
           return { ok: false, reason: 'Blocked untrusted URL' };
         }
         await shell.openExternal(parsed.toString());
         return { ok: true };
       } catch {
         return { ok: false, reason: 'Invalid URL' };
+      }
+    });
+
+    ipcMain.handle('update:get-status', () => {
+      if (downloadedUpdatePath && !fs.existsSync(downloadedUpdatePath)) {
+        downloadedUpdatePath = '';
+        downloadedUpdateVersion = '';
+        updateProgressState = { state: 'idle', version: '', percent: 0, receivedBytes: 0, totalBytes: 0, error: '' };
+      }
+      return updateProgressState;
+    });
+
+    ipcMain.handle('update:cancel', () => {
+      cancelActiveUpdateDownload();
+      emitUpdateProgress({ state: 'idle', percent: 0, receivedBytes: 0, totalBytes: 0, error: '' });
+      return { ok: true };
+    });
+
+    ipcMain.handle('update:download', async (e, { url: rawUrl, version, assetName } = {}) => {
+      const targetUrl = String(rawUrl || '').trim();
+      const safeVer = String(version || 'latest').replace(/[^0-9A-Za-z._-]/g, '').slice(0, 32) || 'latest';
+      if (!isTrustedUpdateUrl(targetUrl)) {
+        const err = 'Blocked untrusted update URL';
+        emitUpdateProgress({ state: 'error', version: safeVer, error: err });
+        return { ok: false, error: err };
+      }
+
+      // If this exact version is already downloaded and intact, reuse it immediately
+      if (
+        downloadedUpdateVersion === safeVer &&
+        downloadedUpdatePath &&
+        fs.existsSync(downloadedUpdatePath)
+      ) {
+        const size = fs.statSync(downloadedUpdatePath).size;
+        emitUpdateProgress({
+          state: 'downloaded',
+          version: safeVer,
+          percent: 100,
+          receivedBytes: size,
+          totalBytes: size,
+          error: '',
+        });
+        return { ok: true, alreadyDownloaded: true };
+      }
+
+      cancelActiveUpdateDownload();
+      downloadedUpdatePath = '';
+      downloadedUpdateVersion = '';
+
+      const updatesDir = path.join(app.getPath('temp'), 'NoteJotter-Updates');
+      try {
+        fs.mkdirSync(updatesDir, { recursive: true });
+      } catch (mkdirErr) {
+        const err = 'Could not create temp update folder';
+        emitUpdateProgress({ state: 'error', version: safeVer, error: err });
+        return { ok: false, error: err };
+      }
+
+      const rawName = String(assetName || `NoteJotter-Setup-${safeVer}.exe`).replace(/[^0-9A-Za-z._-]/g, '_');
+      const finalName = rawName.toLowerCase().endsWith('.exe') ? rawName : `NoteJotter-Setup-${safeVer}.exe`;
+      const finalPath = path.join(updatesDir, finalName);
+      const partPath = `${finalPath}.part`;
+      activeUpdatePartPath = partPath;
+
+      emitUpdateProgress({
+        state: 'downloading',
+        version: safeVer,
+        percent: 0,
+        receivedBytes: 0,
+        totalBytes: 0,
+        error: '',
+      });
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
+        };
+
+        const fetchWithRedirects = (currentUrl, hopsLeft) => {
+          if (!isTrustedUpdateUrl(currentUrl)) {
+            cancelActiveUpdateDownload();
+            const err = 'Blocked untrusted redirect';
+            emitUpdateProgress({ state: 'error', version: safeVer, error: err });
+            return finish({ ok: false, error: err });
+          }
+
+          const req = https.get(
+            currentUrl,
+            {
+              headers: {
+                'User-Agent': `NoteJotter/${app.getVersion()}`,
+                Accept: 'application/octet-stream',
+              },
+            },
+            (res) => {
+              const status = res.statusCode || 0;
+              if (status >= 300 && status < 400 && res.headers.location) {
+                res.resume();
+                if (hopsLeft <= 0) {
+                  cancelActiveUpdateDownload();
+                  const err = 'Too many redirects';
+                  emitUpdateProgress({ state: 'error', version: safeVer, error: err });
+                  return finish({ ok: false, error: err });
+                }
+                let nextUrl = '';
+                try {
+                  nextUrl = new URL(res.headers.location, currentUrl).toString();
+                } catch {
+                  nextUrl = '';
+                }
+                return fetchWithRedirects(nextUrl, hopsLeft - 1);
+              }
+
+              if (status !== 200) {
+                res.resume();
+                cancelActiveUpdateDownload();
+                const err = `Download failed (HTTP ${status})`;
+                emitUpdateProgress({ state: 'error', version: safeVer, error: err });
+                return finish({ ok: false, error: err });
+              }
+
+              const totalBytes = parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
+              let receivedBytes = 0;
+              let lastEmitAt = 0;
+              const writeStream = fs.createWriteStream(partPath);
+
+              writeStream.on('error', (err) => {
+                try { res.destroy(); } catch {}
+                cancelActiveUpdateDownload();
+                const msg = err?.message || 'Failed to write installer';
+                emitUpdateProgress({ state: 'error', version: safeVer, error: msg });
+                finish({ ok: false, error: msg });
+              });
+
+              res.on('data', (chunk) => {
+                receivedBytes += chunk.length;
+                const now = Date.now();
+                if (now - lastEmitAt >= 80 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+                  lastEmitAt = now;
+                  const percent = totalBytes > 0 ? Math.min(99, Math.round((receivedBytes / totalBytes) * 100)) : 0;
+                  emitUpdateProgress({
+                    state: 'downloading',
+                    version: safeVer,
+                    percent,
+                    receivedBytes,
+                    totalBytes,
+                    error: '',
+                  });
+                }
+              });
+
+              res.on('error', (err) => {
+                try { writeStream.destroy(); } catch {}
+                cancelActiveUpdateDownload();
+                const msg = err?.message || 'Network interrupted';
+                emitUpdateProgress({ state: 'error', version: safeVer, error: msg });
+                finish({ ok: false, error: msg });
+              });
+
+              writeStream.on('finish', () => {
+                activeUpdateReq = null;
+                activeUpdatePartPath = '';
+                try {
+                  // Verify PE header ('MZ') so we never launch an HTML error page
+                  const fd = fs.openSync(partPath, 'r');
+                  const magic = Buffer.alloc(2);
+                  fs.readSync(fd, magic, 0, 2, 0);
+                  fs.closeSync(fd);
+                  if (magic[0] !== 0x4d || magic[1] !== 0x5a) {
+                    fs.unlinkSync(partPath);
+                    const err = 'Downloaded file is not a valid Windows installer';
+                    emitUpdateProgress({ state: 'error', version: safeVer, error: err });
+                    return finish({ ok: false, error: err });
+                  }
+                  if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+                  fs.renameSync(partPath, finalPath);
+                  downloadedUpdatePath = finalPath;
+                  downloadedUpdateVersion = safeVer;
+                  const finalSize = fs.statSync(finalPath).size;
+                  emitUpdateProgress({
+                    state: 'downloaded',
+                    version: safeVer,
+                    percent: 100,
+                    receivedBytes: finalSize,
+                    totalBytes: finalSize,
+                    error: '',
+                  });
+                  finish({ ok: true });
+                } catch (err) {
+                  try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+                  const msg = err?.message || 'Failed to finalize installer';
+                  emitUpdateProgress({ state: 'error', version: safeVer, error: msg });
+                  finish({ ok: false, error: msg });
+                }
+              });
+
+              res.pipe(writeStream);
+            }
+          );
+
+          activeUpdateReq = req;
+          req.on('error', (err) => {
+            if (settled) return;
+            cancelActiveUpdateDownload();
+            const msg = err?.message || 'Could not reach GitHub';
+            emitUpdateProgress({ state: 'error', version: safeVer, error: msg });
+            finish({ ok: false, error: msg });
+          });
+        };
+
+        fetchWithRedirects(targetUrl, 6);
+      });
+    });
+
+    ipcMain.handle('update:install-and-restart', async () => {
+      if (!downloadedUpdatePath || !downloadedUpdatePath.toLowerCase().endsWith('.exe') || !fs.existsSync(downloadedUpdatePath)) {
+        return { ok: false, error: 'Installer not found — please download again' };
+      }
+      try {
+        // shell.openPath uses ShellExecuteEx so UAC elevation works cleanly and detaches from NoteJotter
+        const errStr = await shell.openPath(downloadedUpdatePath);
+        if (errStr) {
+          return { ok: false, error: errStr };
+        }
+        // Give Windows a brief moment to hand off to the setup wizard, then quit NoteJotter cleanly
+        setTimeout(() => {
+          app.quit();
+        }, 250);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Could not start installer' };
       }
     });
 
@@ -1908,6 +2211,376 @@ function createWindow(options = {}) {
       });
     });
 
+    // Live Type to Active App v2 (Windows): native Win32 SendInput (KEYEVENTF_UNICODE + VK_BACK/RETURN/LEFT/RIGHT)
+    // Zero clipboard pollution for normal typing, preserves MS Word formatting, ~1ms latency, synchronous OK ACKs.
+    let liveTypePendingResolve = null;
+    let liveTypeStdoutBuf = '';
+
+    const stopLiveTypeHelper = () => {
+      if (liveTypePendingResolve) {
+        try { liveTypePendingResolve(); } catch {}
+        liveTypePendingResolve = null;
+      }
+      liveTypeStdoutBuf = '';
+      if (liveTypeHelper) {
+        try { liveTypeHelper.stdin.end(); } catch {}
+        try { liveTypeHelper.kill(); } catch {}
+        liveTypeHelper = null;
+      }
+    };
+
+    const ensureLiveTypeHelper = () => {
+      if (process.platform !== 'win32') return null;
+      if (liveTypeHelper && !liveTypeHelper.killed) return liveTypeHelper;
+      try {
+        const psScript = `
+$code = @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class NoteJotterInput {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct INPUT { public uint type; public InputUnion U; }
+  [StructLayout(LayoutKind.Explicit)]
+  public struct InputUnion {
+    [FieldOffset(0)] public MOUSEINPUT mi;
+    [FieldOffset(0)] public KEYBDINPUT ki;
+    [FieldOffset(0)] public HARDWAREINPUT hi;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL; public ushort wParamH; }
+
+  const uint INPUT_KEYBOARD = 1;
+  const uint KEYEVENTF_KEYUP = 0x0002;
+  const uint KEYEVENTF_UNICODE = 0x0004;
+
+  [DllImport("user32.dll", SetLastError = true)]
+  static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+  static INPUT VkInput(ushort vk, bool up) {
+    return new INPUT {
+      type = INPUT_KEYBOARD,
+      U = new InputUnion {
+        ki = new KEYBDINPUT { wVk = vk, wScan = 0, dwFlags = up ? KEYEVENTF_KEYUP : 0u, time = 0, dwExtraInfo = IntPtr.Zero }
+      }
+    };
+  }
+
+  static INPUT UniInput(char ch, bool up) {
+    return new INPUT {
+      type = INPUT_KEYBOARD,
+      U = new InputUnion {
+        ki = new KEYBDINPUT { wVk = 0, wScan = (ushort)ch, dwFlags = up ? (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP) : KEYEVENTF_UNICODE, time = 0, dwExtraInfo = IntPtr.Zero }
+      }
+    };
+  }
+
+  static void Flush(List<INPUT> list) {
+    if (list.Count == 0) return;
+    SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    list.Clear();
+  }
+
+  public static void SendVk(ushort vk, int count) {
+    if (count <= 0) return;
+    var list = new List<INPUT>(Math.Min(count * 2, 64));
+    for (int i = 0; i < count; i++) {
+      list.Add(VkInput(vk, false));
+      list.Add(VkInput(vk, true));
+      if (list.Count >= 40) Flush(list);
+    }
+    Flush(list);
+  }
+
+  public static void SendPaste() {
+    var arr = new INPUT[] {
+      VkInput(0x11, false),
+      VkInput(0x56, false),
+      VkInput(0x56, true),
+      VkInput(0x11, true)
+    };
+    SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  public static void SendText(string s) {
+    if (string.IsNullOrEmpty(s)) return;
+    var list = new List<INPUT>(64);
+    for (int i = 0; i < s.Length; i++) {
+      char ch = s[i];
+      if (ch == '\\r') {
+        if (i + 1 < s.Length && s[i + 1] == '\\n') i++;
+        list.Add(VkInput(0x0D, false));
+        list.Add(VkInput(0x0D, true));
+      } else if (ch == '\\n') {
+        list.Add(VkInput(0x0D, false));
+        list.Add(VkInput(0x0D, true));
+      } else if (ch == '\\t') {
+        list.Add(VkInput(0x09, false));
+        list.Add(VkInput(0x09, true));
+      } else {
+        list.Add(UniInput(ch, false));
+        list.Add(UniInput(ch, true));
+      }
+      if (list.Count >= 64) Flush(list);
+    }
+    Flush(list);
+  }
+}
+"@
+Add-Type -TypeDefinition $code -Language CSharp
+[Console]::Out.WriteLine("READY")
+[Console]::Out.Flush()
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  if ($line -eq "PASTE") {
+    [NoteJotterInput]::SendPaste()
+  } elseif ($line -match "^KEY:(\\d+):(\\d+)$") {
+    $vk = [uint16]$Matches[1]
+    $n = [Math]::Min([int]$Matches[2], 200)
+    if ($n -gt 0) { [NoteJotterInput]::SendVk($vk, $n) }
+  } elseif ($line.StartsWith("TEXT:")) {
+    $b64 = $line.Substring(5)
+    if ($b64.Length -gt 0) {
+      $txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
+      [NoteJotterInput]::SendText($txt)
+    }
+  }
+  [Console]::Out.WriteLine("OK")
+  [Console]::Out.Flush()
+}
+`;
+        const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+        const proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'ignore'],
+        });
+        liveTypeStdoutBuf = '';
+        proc.stdout.on('data', (chunk) => {
+          liveTypeStdoutBuf += chunk.toString('utf8');
+          let nl;
+          while ((nl = liveTypeStdoutBuf.indexOf('\n')) !== -1) {
+            const line = liveTypeStdoutBuf.slice(0, nl).trim();
+            liveTypeStdoutBuf = liveTypeStdoutBuf.slice(nl + 1);
+            if (line === 'OK' && liveTypePendingResolve) {
+              const fn = liveTypePendingResolve;
+              liveTypePendingResolve = null;
+              fn();
+            }
+          }
+        });
+        proc.on('exit', () => {
+          if (liveTypePendingResolve) {
+            const fn = liveTypePendingResolve;
+            liveTypePendingResolve = null;
+            fn();
+          }
+          if (liveTypeHelper === proc) liveTypeHelper = null;
+        });
+        proc.on('error', () => {
+          if (liveTypePendingResolve) {
+            const fn = liveTypePendingResolve;
+            liveTypePendingResolve = null;
+            fn();
+          }
+          if (liveTypeHelper === proc) liveTypeHelper = null;
+        });
+        liveTypeHelper = proc;
+        return proc;
+      } catch {
+        return null;
+      }
+    };
+
+    const sendLiveTypeCmd = (helper, cmd, timeoutMs = 1500) => {
+      return new Promise((resolve) => {
+        if (!helper || helper.killed || !helper.stdin || helper.stdin.destroyed) {
+          return resolve();
+        }
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (liveTypePendingResolve === finish) liveTypePendingResolve = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        liveTypePendingResolve = finish;
+        try {
+          helper.stdin.write(`${cmd}\n`);
+        } catch {
+          finish();
+        }
+      });
+    };
+
+    ipcMain.handle('livetype:set-enabled', (e, flag) => {
+      liveTypeEnabled = Boolean(flag) && process.platform === 'win32';
+      if (liveTypeEnabled) {
+        ensureLiveTypeHelper();
+      } else {
+        stopLiveTypeHelper();
+      }
+      return liveTypeEnabled;
+    });
+
+    ipcMain.handle('livetype:get-enabled', () => liveTypeEnabled);
+
+    ipcMain.on('livetype:delta', (e, delta) => {
+      if (!liveTypeEnabled || process.platform !== 'win32') return;
+      if (!delta || typeof delta !== 'object') return;
+      // Never inject keystrokes while NoteJotter itself is the focused window
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return;
+
+      const leftSteps = Math.max(0, Math.min(24, Math.floor(Number(delta.leftSteps) || 0)));
+      const backspaces = Math.max(0, Math.min(160, Math.floor(Number(delta.backspaces) || 0)));
+      const insertText = typeof delta.insertText === 'string' ? delta.insertText.slice(0, 8192) : '';
+      const rightSteps = Math.max(0, Math.min(24, Math.floor(Number(delta.rightSteps) || 0)));
+      if (leftSteps === 0 && backspaces === 0 && !insertText && rightSteps === 0) return;
+
+      liveTypeQueue = liveTypeQueue.then(async () => {
+        if (!liveTypeEnabled) return;
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) return;
+        const helper = ensureLiveTypeHelper();
+        if (!helper || !helper.stdin || helper.stdin.destroyed) return;
+
+        if (leftSteps > 0) {
+          await sendLiveTypeCmd(helper, `KEY:37:${leftSteps}`);
+        }
+        if (backspaces > 0) {
+          await sendLiveTypeCmd(helper, `KEY:8:${backspaces}`);
+        }
+        if (insertText) {
+          if (insertText.length <= 200) {
+            const b64 = Buffer.from(insertText, 'utf8').toString('base64');
+            await sendLiveTypeCmd(helper, `TEXT:${b64}`);
+          } else {
+            // Fast-path clipboard paste only for large multi-paragraph pastes (> 200 chars)
+            const prevClip = clipboard.readText();
+            clipboard.writeText(insertText);
+            await sendLiveTypeCmd(helper, 'PASTE');
+            await new Promise((r) => setTimeout(r, 90));
+            try {
+              if (clipboard.readText() === insertText) {
+                clipboard.writeText(prevClip);
+              }
+            } catch {}
+          }
+        }
+        if (rightSteps > 0) {
+          await sendLiveTypeCmd(helper, `KEY:39:${rightSteps}`);
+        }
+      }).catch(() => {});
+    });
+
+    ipcMain.handle('ocr:pick-and-extract', async () => {
+      if (process.platform !== 'win32') {
+        return { ok: false, error: 'Built-in OCR is supported on Windows' };
+      }
+      const result = await dialog.showOpenDialog(mainWindow || undefined, {
+        title: 'Select Image to Extract Text',
+        properties: ['openFile'],
+        filters: [
+          { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'bmp', 'webp', 'gif', 'tif', 'tiff'] },
+        ],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { ok: false, canceled: true };
+      }
+      const imagePath = path.resolve(result.filePaths[0]);
+      if (!fs.existsSync(imagePath)) {
+        return { ok: false, error: 'Selected image not found' };
+      }
+
+      const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1'
+})[0]
+
+function Await-WinRT($op, $resultType) {
+  $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+  $task.Wait()
+  return $task.Result
+}
+
+$imgPath = $env:NOTEJOTTER_OCR_PATH
+$file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+$stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if (-not $engine) {
+  $lang = [Windows.Globalization.Language]::new('en-US')
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+}
+if (-not $engine) {
+  Write-Output 'OCR_ERR:No Windows OCR language pack installed'
+  exit 0
+}
+
+$ocrResult = Await-WinRT ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$lines = @()
+foreach ($line in $ocrResult.Lines) {
+  $lines += $line.Text
+}
+$joined = ($lines -join "\`n").Trim()
+$b64 = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($joined))
+Write-Output ("OCR_B64:" + $b64)
+`;
+      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+
+      return new Promise((resolve) => {
+        let out = '';
+        let errOut = '';
+        const proc = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+          {
+            windowsHide: true,
+            env: { ...process.env, NOTEJOTTER_OCR_PATH: imagePath },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }
+        );
+        const timer = setTimeout(() => {
+          try { proc.kill(); } catch {}
+          resolve({ ok: false, error: 'OCR timed out' });
+        }, 20000);
+        proc.stdout.on('data', (d) => { out += d.toString('utf8'); });
+        proc.stderr.on('data', (d) => { errOut += d.toString('utf8'); });
+        proc.on('error', () => {
+          clearTimeout(timer);
+          resolve({ ok: false, error: 'Could not launch Windows OCR' });
+        });
+        proc.on('close', () => {
+          clearTimeout(timer);
+          const b64Line = out.split(/\r?\n/).find((l) => l.startsWith('OCR_B64:'));
+          if (b64Line) {
+            const text = Buffer.from(b64Line.slice('OCR_B64:'.length).trim(), 'base64').toString('utf8');
+            return resolve({ ok: true, text });
+          }
+          const errLine = out.split(/\r?\n/).find((l) => l.startsWith('OCR_ERR:'));
+          if (errLine) {
+            return resolve({ ok: false, error: errLine.slice('OCR_ERR:'.length).trim() });
+          }
+          resolve({ ok: false, error: errOut.trim().slice(0, 120) || 'Could not extract text from image' });
+        });
+      });
+    });
+
     // Broadcast to all connected Android devices
     ipcMain.on('lan:broadcast', (e, payload) => {
       if (!payload || typeof payload !== 'object') return;
@@ -2027,6 +2700,20 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  if (activeUpdateReq) {
+    try { activeUpdateReq.destroy(); } catch {}
+    activeUpdateReq = null;
+  }
+  if (activeUpdatePartPath) {
+    try {
+      if (fs.existsSync(activeUpdatePartPath)) fs.unlinkSync(activeUpdatePartPath);
+    } catch {}
+    activeUpdatePartPath = '';
+  }
+  if (liveTypeHelper) {
+    try { liveTypeHelper.kill(); } catch {}
+    liveTypeHelper = null;
+  }
   if (tunnelProcess) {
     try { tunnelProcess.kill(); } catch {}
     tunnelProcess = null;
