@@ -8,12 +8,29 @@ interface UpdateProgressState {
   percent: number;
   receivedBytes: number;
   totalBytes: number;
+  speedBytesPerSec?: number;
+  etaSeconds?: number | null;
+  message?: string;
   error: string;
 }
 
 function formatMB(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 MB';
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSpeed(bytesPerSec?: number): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return '';
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
+}
+
+function formatEta(etaSeconds?: number | null): string {
+  if (etaSeconds == null || etaSeconds <= 0) return '';
+  if (etaSeconds < 60) return `${etaSeconds}s left`;
+  const m = Math.floor(etaSeconds / 60);
+  const s = etaSeconds % 60;
+  return `${m}m ${s}s left`;
 }
 
 interface UpdateModalProps {
@@ -41,43 +58,110 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     percent: 0,
     receivedBytes: 0,
     totalBytes: 0,
+    speedBytesPerSec: 0,
+    etaSeconds: null,
+    message: '',
     error: '',
   });
   const [installing, setInstalling] = useState(false);
 
   const electronAPI = typeof window !== 'undefined' ? (window as any).electronAPI : null;
-  const hasInAppUpdater = Boolean(
+  const androidUpdater = typeof window !== 'undefined' ? (window as any).AndroidUpdater : null;
+
+  const hasDesktopUpdater = Boolean(
     isElectron &&
       electronAPI?.downloadAppUpdate &&
       electronAPI?.installAppUpdateAndRestart &&
       release?.assetName?.toLowerCase().endsWith('.exe')
   );
+  const hasAndroidUpdater = Boolean(
+    !isElectron &&
+      platform === 'android' &&
+      androidUpdater?.downloadAndInstall &&
+      release?.assetName?.toLowerCase().endsWith('.apk')
+  );
+  const hasInAppUpdater = hasDesktopUpdater || hasAndroidUpdater;
 
   useEffect(() => {
     if (!isOpen || !hasInAppUpdater || !release) return;
     let active = true;
 
-    electronAPI.getAppUpdateStatus?.().then((status: UpdateProgressState) => {
-      if (!active || !status) return;
-      if (status.version === release.latestVersion) {
-        setProgress(status);
-      } else {
-        setProgress({ state: 'idle', version: release.latestVersion, percent: 0, receivedBytes: 0, totalBytes: 0, error: '' });
-      }
-    }).catch(() => {});
+    if (hasDesktopUpdater) {
+      electronAPI.getAppUpdateStatus?.().then((status: UpdateProgressState) => {
+        if (!active || !status) return;
+        if (status.version === release.latestVersion) {
+          setProgress(status);
+        } else {
+          setProgress({
+            state: 'idle',
+            version: release.latestVersion,
+            percent: 0,
+            receivedBytes: 0,
+            totalBytes: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: null,
+            message: '',
+            error: '',
+          });
+        }
+      }).catch(() => {});
 
-    const unsub = electronAPI.onAppUpdateProgress?.((data: UpdateProgressState) => {
-      if (!active || !data) return;
-      if (!data.version || data.version === release.latestVersion) {
-        setProgress(data);
-      }
-    });
+      const unsub = electronAPI.onAppUpdateProgress?.((data: UpdateProgressState) => {
+        if (!active || !data) return;
+        if (!data.version || data.version === release.latestVersion) {
+          setProgress(data);
+        }
+      });
 
-    return () => {
-      active = false;
-      if (typeof unsub === 'function') unsub();
-    };
-  }, [isOpen, hasInAppUpdater, release, electronAPI]);
+      return () => {
+        active = false;
+        if (typeof unsub === 'function') unsub();
+      };
+    }
+
+    if (hasAndroidUpdater) {
+      const mapAndroidPayload = (d: any): UpdateProgressState => {
+        const rawStatus = String(d?.status || 'idle');
+        const state: UpdateProgressState['state'] =
+          rawStatus === 'downloading' || rawStatus === 'downloaded' || rawStatus === 'error'
+            ? rawStatus
+            : 'idle';
+        return {
+          state,
+          version: String(d?.latestVersion || release.latestVersion),
+          percent: Number(d?.downloadPercent || 0),
+          receivedBytes: Number(d?.downloadedBytes || 0),
+          totalBytes: Number(d?.totalBytes || 0),
+          speedBytesPerSec: Number(d?.speedBytesPerSec || 0),
+          etaSeconds: typeof d?.etaSeconds === 'number' ? d.etaSeconds : null,
+          message: typeof d?.message === 'string' ? d.message : '',
+          error: state === 'error' ? String(d?.message || 'Download failed') : '',
+        };
+      };
+
+      try {
+        const raw = androidUpdater.getState?.();
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && (!parsed.latestVersion || parsed.latestVersion === release.latestVersion)) {
+            setProgress(mapAndroidPayload(parsed));
+          }
+        }
+      } catch {}
+
+      const onAndroidUpdate = (ev: Event) => {
+        if (!active) return;
+        const detail = (ev as CustomEvent)?.detail;
+        if (!detail) return;
+        setProgress(mapAndroidPayload(detail));
+      };
+      window.addEventListener('android-app-update-state', onAndroidUpdate as EventListener);
+      return () => {
+        active = false;
+        window.removeEventListener('android-app-update-state', onAndroidUpdate as EventListener);
+      };
+    }
+  }, [isOpen, hasInAppUpdater, hasDesktopUpdater, hasAndroidUpdater, release, electronAPI, androidUpdater]);
 
   if (!isOpen || !release) return null;
 
@@ -104,47 +188,68 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       percent: 0,
       receivedBytes: 0,
       totalBytes: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      message: 'Starting download...',
       error: '',
     });
-    const res = await electronAPI.downloadAppUpdate({
-      url: safeDownloadUrl,
-      version: release.latestVersion,
-      assetName: release.assetName || `NoteJotter-Setup-${release.latestVersion}.exe`,
-    });
-    if (res && !res.ok && res.error) {
-      setProgress((prev) => ({ ...prev, state: 'error', error: res.error }));
+
+    if (hasDesktopUpdater) {
+      const res = await electronAPI.downloadAppUpdate({
+        url: safeDownloadUrl,
+        version: release.latestVersion,
+        assetName: release.assetName || `NoteJotter-Setup-${release.latestVersion}.exe`,
+      });
+      if (res && !res.ok && res.error) {
+        setProgress((prev) => ({ ...prev, state: 'error', error: res.error }));
+      }
+    } else if (hasAndroidUpdater) {
+      androidUpdater.downloadAndInstall(safeDownloadUrl, release.latestVersion, safeReleaseUrl);
     }
   };
 
   const handleCancelDownload = async () => {
-    await electronAPI?.cancelAppUpdate?.();
+    if (hasDesktopUpdater) {
+      await electronAPI?.cancelAppUpdate?.();
+    } else if (hasAndroidUpdater) {
+      androidUpdater?.cancelDownload?.();
+    }
     setProgress({
       state: 'idle',
       version: release.latestVersion,
       percent: 0,
       receivedBytes: 0,
       totalBytes: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      message: '',
       error: '',
     });
   };
 
-  const handleRestartAndInstall = async () => {
-    if (!electronAPI?.installAppUpdateAndRestart || installing) return;
-    setInstalling(true);
-    const res = await electronAPI.installAppUpdateAndRestart();
-    if (res && !res.ok) {
-      setInstalling(false);
-      setProgress((prev) => ({
-        ...prev,
-        state: 'error',
-        error: res.error || 'Could not launch installer',
-      }));
+  const handleInstallAction = async () => {
+    if (installing) return;
+    if (hasDesktopUpdater && electronAPI?.installAppUpdateAndRestart) {
+      setInstalling(true);
+      const res = await electronAPI.installAppUpdateAndRestart();
+      if (res && !res.ok) {
+        setInstalling(false);
+        setProgress((prev) => ({
+          ...prev,
+          state: 'error',
+          error: res.error || 'Could not launch installer',
+        }));
+      }
+    } else if (hasAndroidUpdater && androidUpdater?.installDownloadedApk) {
+      androidUpdater.installDownloadedApk();
     }
   };
 
   const isDownloading = hasInAppUpdater && progress.state === 'downloading';
   const isDownloaded = hasInAppUpdater && progress.state === 'downloaded';
   const isError = hasInAppUpdater && progress.state === 'error';
+  const speedText = formatSpeed(progress.speedBytesPerSec);
+  const etaText = formatEta(progress.etaSeconds);
 
   return (
     <div
@@ -154,7 +259,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       }}
     >
       <div
-        className="w-full max-w-[268px] bg-[#18181b]/96 backdrop-blur-2xl border border-white/[0.08] rounded-2xl shadow-2xl p-4 text-neutral-100 space-y-3"
+        className="w-full max-w-[274px] bg-[#18181b]/96 backdrop-blur-2xl border border-white/[0.08] rounded-2xl shadow-2xl p-4 text-neutral-100 space-y-3"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Minimalist Title */}
@@ -193,7 +298,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </ul>
         )}
 
-        {/* In-App Download Progress Bar */}
+        {/* In-App Download Progress Bar + Live Speed/ETA Telemetry */}
         {isDownloading && (
           <div className="space-y-1.5 py-0.5">
             <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
@@ -210,7 +315,20 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               </span>
               <span className="text-emerald-300 font-semibold">{progress.percent}%</span>
             </div>
+            {(speedText || etaText) && (
+              <div className="flex items-center justify-between text-[10px] text-neutral-500">
+                <span>{speedText}</span>
+                <span>{etaText}</span>
+              </div>
+            )}
           </div>
+        )}
+
+        {/* Helpful status message (e.g. Android "Install unknown apps" permission guide) */}
+        {isDownloaded && progress.message && progress.message !== 'Ready to install' && (
+          <p className="text-[10px] text-amber-300/90 text-center leading-snug">
+            {progress.message}
+          </p>
         )}
 
         {/* Error Feedback */}
@@ -222,7 +340,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
         {/* Primary Action */}
         {safeDownloadUrl &&
-          (isElectron ? (
+          (hasInAppUpdater ? (
             isDownloading ? (
               <button
                 type="button"
@@ -236,11 +354,17 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               <button
                 type="button"
                 disabled={installing}
-                onClick={handleRestartAndInstall}
+                onClick={handleInstallAction}
                 className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 active:scale-[0.98] text-xs font-semibold text-zinc-950 flex items-center justify-center gap-1.5 transition-all cursor-pointer outline-none shadow-sm"
               >
                 <RotateCw className={`w-3.5 h-3.5 ${installing ? 'animate-spin' : ''}`} />
-                <span>{installing ? 'Launching Setup...' : 'Restart & Install'}</span>
+                <span>
+                  {hasDesktopUpdater
+                    ? installing
+                      ? 'Launching Setup...'
+                      : 'Restart & Install'
+                    : 'Install Update'}
+                </span>
               </button>
             ) : (
               <button

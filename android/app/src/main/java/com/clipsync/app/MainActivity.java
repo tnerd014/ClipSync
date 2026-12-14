@@ -8,6 +8,7 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Bitmap;
@@ -41,10 +42,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
+import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -93,6 +96,12 @@ public class MainActivity extends BridgeActivity {
     private final AndroidLanHostServer lanHostServer = new AndroidLanHostServer();
     private ActivityResultLauncher<Intent> folderPickerLauncher;
     private ActivityResultLauncher<Intent> shareFilesPickerLauncher;
+
+    private volatile boolean isApkDownloadRunning = false;
+    private volatile boolean cancelApkDownloadRequested = false;
+    private volatile String downloadedApkPath = "";
+    private volatile String pendingInstallApkPath = "";
+    private volatile String lastApkUpdateJson = "";
 
     private static final class PendingSave {
         final OutputStream stream;
@@ -188,7 +197,15 @@ public class MainActivity extends BridgeActivity {
             webView.addJavascriptInterface(new NoteJotterFileBridge(), "NoteJotterFiles");
             // Native local Wi-Fi UDP discovery bridge (finds nearby NoteJotter PCs with zero server)
             webView.addJavascriptInterface(new NoteJotterLanBridge(), "NoteJotterLan");
+            // Native in-app APK downloader & PackageInstaller bridge (eliminates stuck mobile browser downloads)
+            webView.addJavascriptInterface(new AndroidUpdaterBridge(), "AndroidUpdater");
         }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        resumePendingApkInstallIfAllowed();
     }
 
     @Override
@@ -1176,5 +1193,344 @@ public class MainActivity extends BridgeActivity {
                 } catch (Exception ignored) {}
             });
         } catch (Exception ignored) {}
+    }
+
+    private static boolean isTrustedGitHubHost(String rawUrl) {
+        try {
+            URL u = new URL(rawUrl);
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String h = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.US);
+            return "github.com".equals(h)
+                || "objects.githubusercontent.com".equals(h)
+                || "release-assets.githubusercontent.com".equals(h)
+                || "github-releases.githubusercontent.com".equals(h);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void emitAndroidUpdateState(
+        String status,
+        String latestVersion,
+        String releaseUrl,
+        String downloadUrl,
+        String downloadPath,
+        int percent,
+        long downloadedBytes,
+        long totalBytes,
+        long speedBytesPerSec,
+        long etaSeconds,
+        String message
+    ) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("status", status);
+            obj.put("version", getInstalledVersionName());
+            obj.put("latestVersion", latestVersion == null ? "" : latestVersion);
+            obj.put("releaseUrl", releaseUrl == null ? "" : releaseUrl);
+            obj.put("downloadUrl", downloadUrl == null ? "" : downloadUrl);
+            obj.put("downloadPath", downloadPath == null ? "" : downloadPath);
+            obj.put("downloadPercent", percent);
+            obj.put("downloadedBytes", downloadedBytes);
+            obj.put("totalBytes", totalBytes);
+            obj.put("speedBytesPerSec", speedBytesPerSec);
+            if (etaSeconds >= 0) {
+                obj.put("etaSeconds", etaSeconds);
+            } else {
+                obj.put("etaSeconds", JSONObject.NULL);
+            }
+            obj.put("message", message == null ? "" : message);
+            obj.put("restartRequired", false);
+            String json = obj.toString();
+            lastApkUpdateJson = json;
+            final String js =
+                "window.dispatchEvent(new CustomEvent('android-app-update-state', { detail: " +
+                json +
+                " }));";
+            runOnUiThread(() -> {
+                try {
+                    if (getBridge() != null && getBridge().getWebView() != null) {
+                        getBridge().getWebView().evaluateJavascript(js, null);
+                    }
+                } catch (Exception ignored) {}
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private String getInstalledVersionName() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return info.versionName != null ? info.versionName : "1.0.0";
+        } catch (Exception e) {
+            return "1.0.0";
+        }
+    }
+
+    private void resumePendingApkInstallIfAllowed() {
+        String pending = pendingInstallApkPath;
+        if (pending == null || pending.isEmpty()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            return;
+        }
+        File f = new File(pending);
+        pendingInstallApkPath = "";
+        if (f.exists() && f.isFile()) {
+            installApkFile(f);
+        }
+    }
+
+    private void installApkFile(File apkFile) {
+        if (apkFile == null || !apkFile.exists()) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApkPath = apkFile.getAbsolutePath();
+            emitAndroidUpdateState(
+                "downloaded",
+                "",
+                "",
+                "",
+                apkFile.getAbsolutePath(),
+                100,
+                apkFile.length(),
+                apkFile.length(),
+                0,
+                -1,
+                "Allow 'Install unknown apps' for NoteJotter, then return to install."
+            );
+            runOnUiThread(() -> {
+                try {
+                    Intent settingsIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())
+                    );
+                    settingsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(settingsIntent);
+                } catch (Exception ignored) {}
+            });
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                Uri contentUri = FileProvider.getUriForFile(
+                    MainActivity.this,
+                    getPackageName() + ".fileprovider",
+                    apkFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(installIntent);
+            } catch (Exception err) {
+                emitAndroidUpdateState(
+                    "error",
+                    "",
+                    "",
+                    "",
+                    "",
+                    0,
+                    0,
+                    0,
+                    0,
+                    -1,
+                    "Could not open Android installer: " + err.getMessage()
+                );
+            }
+        });
+    }
+
+    private final class AndroidUpdaterBridge {
+        @JavascriptInterface
+        public String getVersion() {
+            return getInstalledVersionName();
+        }
+
+        @JavascriptInterface
+        public String getState() {
+            return lastApkUpdateJson;
+        }
+
+        @JavascriptInterface
+        public void openUrl(String url) {
+            if (url == null || !isTrustedGitHubHost(url)) return;
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception ignored) {}
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelDownload() {
+            cancelApkDownloadRequested = true;
+        }
+
+        @JavascriptInterface
+        public void installDownloadedApk() {
+            String path = downloadedApkPath;
+            if (path == null || path.isEmpty()) return;
+            File f = new File(path);
+            if (f.exists() && f.isFile()) {
+                installApkFile(f);
+            }
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstall(String downloadUrl, String latestVersion, String releaseUrl) {
+            if (isApkDownloadRunning) return;
+            final String safeUrl = downloadUrl == null ? "" : downloadUrl.trim();
+            final String safeVer = latestVersion == null ? "latest" : latestVersion.replaceAll("[^0-9A-Za-z._-]", "");
+            final String safeRelUrl = releaseUrl == null ? "" : releaseUrl.trim();
+
+            if (!isTrustedGitHubHost(safeUrl)) {
+                emitAndroidUpdateState("error", safeVer, safeRelUrl, safeUrl, "", 0, 0, 0, 0, -1, "Blocked untrusted update URL");
+                return;
+            }
+
+            isApkDownloadRunning = true;
+            cancelApkDownloadRequested = false;
+
+            new Thread(() -> {
+                File partFile = null;
+                HttpURLConnection conn = null;
+                try {
+                    File updatesDir = new File(getCacheDir(), "updates");
+                    if (!updatesDir.exists()) updatesDir.mkdirs();
+                    File[] oldFiles = updatesDir.listFiles();
+                    if (oldFiles != null) {
+                        for (File old : oldFiles) {
+                            try { old.delete(); } catch (Exception ignored) {}
+                        }
+                    }
+
+                    File finalFile = new File(updatesDir, "NoteJotter-" + (safeVer.isEmpty() ? "latest" : safeVer) + ".apk");
+                    partFile = new File(updatesDir, finalFile.getName() + ".part");
+
+                    emitAndroidUpdateState("downloading", safeVer, safeRelUrl, safeUrl, "", 0, 0, 0, 0, -1, "Connecting...");
+
+                    String currentUrl = safeUrl;
+                    int hops = 0;
+                    while (hops < 10) {
+                        if (!isTrustedGitHubHost(currentUrl)) {
+                            throw new SecurityException("Blocked untrusted redirect");
+                        }
+                        conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(20000);
+                        conn.setRequestProperty("User-Agent", "NoteJotter-Android/" + getInstalledVersionName());
+                        conn.setRequestProperty("Accept", "application/octet-stream");
+                        int code = conn.getResponseCode();
+                        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            conn = null;
+                            if (loc == null || loc.isEmpty()) throw new Exception("Empty redirect");
+                            currentUrl = new URL(new URL(currentUrl), loc).toString();
+                            hops++;
+                            continue;
+                        }
+                        if (code != 200) {
+                            throw new Exception("HTTP " + code);
+                        }
+                        break;
+                    }
+                    if (conn == null) throw new Exception("Too many redirects");
+
+                    long totalBytes = conn.getContentLengthLong();
+                    long downloaded = 0;
+                    long lastEmitTime = System.currentTimeMillis();
+                    long lastEmitBytes = 0;
+                    double smoothedSpeed = 0;
+
+                    try (InputStream in = conn.getInputStream();
+                         OutputStream out = new BufferedOutputStream(new FileOutputStream(partFile), 32768)) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            if (cancelApkDownloadRequested) {
+                                throw new InterruptedException("Download canceled");
+                            }
+                            out.write(buf, 0, n);
+                            downloaded += n;
+                            long now = System.currentTimeMillis();
+                            long dt = now - lastEmitTime;
+                            if (dt >= 160 || (totalBytes > 0 && downloaded >= totalBytes)) {
+                                double instSpeed = dt > 0 ? ((downloaded - lastEmitBytes) * 1000.0) / dt : 0;
+                                smoothedSpeed = smoothedSpeed > 0 ? (smoothedSpeed * 0.65 + instSpeed * 0.35) : instSpeed;
+                                long remaining = totalBytes > 0 ? Math.max(0, totalBytes - downloaded) : 0;
+                                long eta = (smoothedSpeed > 1024 && remaining > 0) ? (long) Math.ceil(remaining / smoothedSpeed) : -1;
+                                int pct = totalBytes > 0 ? (int) Math.min(99, (downloaded * 100L) / totalBytes) : 0;
+                                lastEmitTime = now;
+                                lastEmitBytes = downloaded;
+                                emitAndroidUpdateState(
+                                    "downloading",
+                                    safeVer,
+                                    safeRelUrl,
+                                    safeUrl,
+                                    "",
+                                    pct,
+                                    downloaded,
+                                    totalBytes > 0 ? totalBytes : 0,
+                                    (long) smoothedSpeed,
+                                    eta,
+                                    "Downloading update..."
+                                );
+                            }
+                        }
+                        out.flush();
+                    }
+
+                    if (totalBytes > 0 && downloaded != totalBytes) {
+                        throw new Exception("Incomplete download");
+                    }
+
+                    // Verify ZIP/APK magic bytes (PK\x03\x04)
+                    byte[] magic = new byte[4];
+                    try (FileInputStream fis = new FileInputStream(partFile)) {
+                        if (fis.read(magic) < 4 || magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04) {
+                            throw new Exception("Downloaded file is not a valid APK");
+                        }
+                    }
+
+                    if (finalFile.exists()) finalFile.delete();
+                    if (!partFile.renameTo(finalFile)) {
+                        throw new Exception("Could not finalize APK file");
+                    }
+                    downloadedApkPath = finalFile.getAbsolutePath();
+                    emitAndroidUpdateState(
+                        "downloaded",
+                        safeVer,
+                        safeRelUrl,
+                        safeUrl,
+                        downloadedApkPath,
+                        100,
+                        finalFile.length(),
+                        finalFile.length(),
+                        0,
+                        -1,
+                        "Ready to install"
+                    );
+                    installApkFile(finalFile);
+                } catch (InterruptedException canceled) {
+                    if (partFile != null && partFile.exists()) {
+                        try { partFile.delete(); } catch (Exception ignored) {}
+                    }
+                    emitAndroidUpdateState("idle", safeVer, safeRelUrl, safeUrl, "", 0, 0, 0, 0, -1, "");
+                } catch (Throwable err) {
+                    if (partFile != null && partFile.exists()) {
+                        try { partFile.delete(); } catch (Exception ignored) {}
+                    }
+                    String msg = err.getMessage() != null ? err.getMessage() : "Download failed";
+                    emitAndroidUpdateState("error", safeVer, safeRelUrl, safeUrl, "", 0, 0, 0, 0, -1, msg);
+                } finally {
+                    if (conn != null) {
+                        try { conn.disconnect(); } catch (Exception ignored) {}
+                    }
+                    isApkDownloadRunning = false;
+                    cancelApkDownloadRequested = false;
+                }
+            }, "NoteJotter-APK-Updater").start();
+        }
     }
 }

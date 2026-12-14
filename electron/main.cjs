@@ -40,6 +40,8 @@ let updateProgressState = {
   percent: 0,
   receivedBytes: 0,
   totalBytes: 0,
+  speedBytesPerSec: 0,
+  etaSeconds: null,
   error: '',
 };
 let wss = null;
@@ -1662,22 +1664,30 @@ function createWindow(options = {}) {
 
               const totalBytes = parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
               let receivedBytes = 0;
-              let lastEmitAt = 0;
+              let lastEmitAt = Date.now();
+              let lastEmitBytes = 0;
+              let smoothedSpeed = 0;
               const writeStream = fs.createWriteStream(partPath);
 
               writeStream.on('error', (err) => {
                 try { res.destroy(); } catch {}
                 cancelActiveUpdateDownload();
                 const msg = err?.message || 'Failed to write installer';
-                emitUpdateProgress({ state: 'error', version: safeVer, error: msg });
+                emitUpdateProgress({ state: 'error', version: safeVer, speedBytesPerSec: 0, etaSeconds: null, error: msg });
                 finish({ ok: false, error: msg });
               });
 
               res.on('data', (chunk) => {
                 receivedBytes += chunk.length;
                 const now = Date.now();
-                if (now - lastEmitAt >= 80 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+                const dtMs = now - lastEmitAt;
+                if (dtMs >= 160 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+                  const instantSpeed = dtMs > 0 ? ((receivedBytes - lastEmitBytes) * 1000) / dtMs : 0;
+                  smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instantSpeed * 0.35 : instantSpeed;
+                  const remaining = totalBytes > 0 ? Math.max(0, totalBytes - receivedBytes) : 0;
+                  const etaSeconds = smoothedSpeed > 1024 && remaining > 0 ? Math.ceil(remaining / smoothedSpeed) : null;
                   lastEmitAt = now;
+                  lastEmitBytes = receivedBytes;
                   const percent = totalBytes > 0 ? Math.min(99, Math.round((receivedBytes / totalBytes) * 100)) : 0;
                   emitUpdateProgress({
                     state: 'downloading',
@@ -1685,6 +1695,8 @@ function createWindow(options = {}) {
                     percent,
                     receivedBytes,
                     totalBytes,
+                    speedBytesPerSec: Math.round(smoothedSpeed),
+                    etaSeconds,
                     error: '',
                   });
                 }
@@ -1758,15 +1770,34 @@ function createWindow(options = {}) {
         return { ok: false, error: 'Installer not found — please download again' };
       }
       try {
-        // shell.openPath uses ShellExecuteEx so UAC elevation works cleanly and detaches from NoteJotter
-        const errStr = await shell.openPath(downloadedUpdatePath);
+        // shell.openPath uses ShellExecuteExW so UAC elevation works cleanly and detaches from NoteJotter
+        let errStr = await shell.openPath(downloadedUpdatePath);
+        if (errStr) {
+          // Fallback to cmd start
+          try {
+            const child = spawn('cmd.exe', ['/c', 'start', '', downloadedUpdatePath], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+            });
+            child.unref();
+            errStr = '';
+          } catch {}
+        }
         if (errStr) {
           return { ok: false, error: errStr };
         }
-        // Give Windows a brief moment to hand off to the setup wizard, then quit NoteJotter cleanly
+        // Destroy windows and exit immediately so WebSockets/tray never lock NoteJotter.exe during NSIS upgrade
         setTimeout(() => {
-          app.quit();
-        }, 250);
+          try {
+            if (liveTypeHelper) { try { liveTypeHelper.kill(); } catch {} }
+            if (tunnelProcess) { try { tunnelProcess.kill(); } catch {} }
+            for (const win of BrowserWindow.getAllWindows()) {
+              try { win.destroy(); } catch {}
+            }
+          } catch {}
+          app.exit(0);
+        }, 450);
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err?.message || 'Could not start installer' };
