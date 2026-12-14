@@ -16,7 +16,17 @@ let tray = null;
 let embeddedServer = null;
 let discoverySocket = null;
 let tunnelProcess = null;
-let tunnelState = { active: false, starting: false, url: '', provider: '', error: '' };
+let tunnelDownloadReq = null;
+let tunnelRunId = 0;
+let tunnelState = {
+  active: false,
+  starting: false,
+  url: '',
+  provider: '',
+  statusText: '',
+  downloadPercent: 0,
+  error: '',
+};
 let liveTypeEnabled = false;
 let liveTypeHelper = null;
 let liveTypeQueue = Promise.resolve();
@@ -660,7 +670,12 @@ function startEmbeddedLanServer() {
     }
     let currentSessionId = 'DEFAULT';
     const remoteIp = req?.socket?.remoteAddress || 'unknown';
-    const isLoopback = !req?.headers?.['x-forwarded-for'] && (remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1');
+    const isRawLoopback = remoteIp === '127.0.0.1' || remoteIp === '::1' || remoteIp === '::ffff:127.0.0.1';
+    const cfConnectingIp = String(req?.headers?.['cf-connecting-ip'] || '').trim();
+    const xffRaw = String(req?.headers?.['x-forwarded-for'] || '').trim();
+    const forwardedIp = cfConnectingIp || (xffRaw ? xffRaw.split(',')[0].trim() : '');
+    const isLoopback = !forwardedIp && isRawLoopback;
+    const rateLimitIp = (isRawLoopback && forwardedIp) ? forwardedIp : remoteIp;
     const originHeader = String(req?.headers?.origin || '').trim();
     const isTrustedDesktopOrigin =
       !originHeader ||
@@ -704,7 +719,7 @@ function startEmbeddedLanServer() {
 
           // PIN Security Verification + Brute-Force Lockout for remote devices:
           if (!isDesktopLocal && session.pin) {
-            const limit = checkRateLimit(remoteIp);
+            const limit = checkRateLimit(rateLimitIp);
             if (!limit.allowed) {
               ws.send(JSON.stringify({
                 type: 'auth:error',
@@ -719,7 +734,7 @@ function startEmbeddedLanServer() {
 
             const clientPin = typeof msg.pin === 'string' ? msg.pin : '';
             if (!timingSafePinEqual(clientPin, session.pin)) {
-              const fail = recordFailedPin(remoteIp);
+              const fail = recordFailedPin(rateLimitIp);
               ws.send(JSON.stringify({
                 type: 'auth:error',
                 sessionId: currentSessionId,
@@ -732,7 +747,7 @@ function startEmbeddedLanServer() {
               }));
               return;
             }
-            clearFailedPin(remoteIp);
+            clearFailedPin(rateLimitIp);
           }
 
           clients.set(ws, {
@@ -2095,7 +2110,8 @@ function createWindow(options = {}) {
       }
     });
 
-    // Built-in PC Direct Internet Tunnel (no cloud hosting — traffic goes straight to this PC's local port)
+    // Built-in PC Direct Internet Tunnel (Cloudflare Quick Tunnel primary + OpenSSH localhost.run fallback)
+    // Zero cloud hosting, zero account required — traffic goes straight to this PC's local port.
     const emitTunnelState = () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('tunnel:status', { ...tunnelState });
@@ -2103,27 +2119,312 @@ function createWindow(options = {}) {
     };
 
     const stopDirectTunnel = () => {
+      tunnelRunId += 1;
+      if (tunnelDownloadReq) {
+        try { tunnelDownloadReq.destroy(); } catch {}
+        tunnelDownloadReq = null;
+      }
       if (tunnelProcess) {
         try { tunnelProcess.kill(); } catch {}
         tunnelProcess = null;
       }
-      tunnelState = { active: false, starting: false, url: '', provider: '', error: '' };
+      tunnelState = {
+        active: false,
+        starting: false,
+        url: '',
+        provider: '',
+        statusText: '',
+        downloadPercent: 0,
+        error: '',
+      };
       emitTunnelState();
     };
 
-    ipcMain.handle('tunnel:status', () => ({ ...tunnelState }));
-
-    ipcMain.handle('tunnel:stop', () => {
-      stopDirectTunnel();
-      return { ok: true };
-    });
-
-    ipcMain.handle('tunnel:start', async () => {
-      if (tunnelState.active && tunnelState.url && tunnelProcess) {
-        return { ok: true, ...tunnelState };
+    const isValidWinExe = (filePath) => {
+      try {
+        if (!fs.existsSync(filePath)) return false;
+        const stat = fs.statSync(filePath);
+        if (stat.size < 1024 * 1024) return false;
+        const fd = fs.openSync(filePath, 'r');
+        const magic = Buffer.alloc(2);
+        fs.readSync(fd, magic, 0, 2, 0);
+        fs.closeSync(fd);
+        return magic[0] === 0x4d && magic[1] === 0x5a;
+      } catch {
+        return false;
       }
-      stopDirectTunnel();
-      tunnelState = { active: false, starting: true, url: '', provider: 'localhost.run', error: '' };
+    };
+
+    const ensureCloudflaredBinary = () => {
+      const binDir = path.join(app.getPath('userData'), 'bin');
+      const targetExe = path.join(binDir, 'cloudflared.exe');
+      if (isValidWinExe(targetExe)) {
+        return Promise.resolve({ ok: true, exePath: targetExe });
+      }
+
+      const partPath = `${targetExe}.part`;
+      try {
+        fs.mkdirSync(binDir, { recursive: true });
+      } catch {
+        return Promise.resolve({ ok: false, error: 'Could not create bin folder' });
+      }
+
+      const downloadUrl =
+        process.arch === 'ia32'
+          ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-386.exe'
+          : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
+
+      tunnelState = {
+        ...tunnelState,
+        starting: true,
+        provider: 'Cloudflare',
+        statusText: 'Setting up Cloudflare (one-time)...',
+        downloadPercent: 0,
+        error: '',
+      };
+      emitTunnelState();
+
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          tunnelDownloadReq = null;
+          resolve(res);
+        };
+
+        const cleanupPart = () => {
+          try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+        };
+
+        const fetchUrl = (currentUrl, hopsLeft) => {
+          if (!isTrustedUpdateUrl(currentUrl)) {
+            cleanupPart();
+            return finish({ ok: false, error: 'Untrusted Cloudflare download redirect' });
+          }
+
+          const req = https.get(
+            currentUrl,
+            {
+              headers: {
+                'User-Agent': `NoteJotter/${app.getVersion()}`,
+                Accept: 'application/octet-stream',
+              },
+            },
+            (res) => {
+              const status = res.statusCode || 0;
+              if (status >= 300 && status < 400 && res.headers.location) {
+                res.resume();
+                if (hopsLeft <= 0) {
+                  cleanupPart();
+                  return finish({ ok: false, error: 'Too many redirects' });
+                }
+                let nextUrl = '';
+                try { nextUrl = new URL(res.headers.location, currentUrl).toString(); } catch {}
+                return fetchUrl(nextUrl, hopsLeft - 1);
+              }
+              if (status !== 200) {
+                res.resume();
+                cleanupPart();
+                return finish({ ok: false, error: `Cloudflare download HTTP ${status}` });
+              }
+
+              const totalBytes = parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
+              let received = 0;
+              let lastEmit = 0;
+              const ws = fs.createWriteStream(partPath);
+
+              ws.on('error', () => {
+                try { res.destroy(); } catch {}
+                cleanupPart();
+                finish({ ok: false, error: 'Failed to write cloudflared.exe' });
+              });
+
+              res.on('data', (chunk) => {
+                received += chunk.length;
+                const now = Date.now();
+                if (now - lastEmit >= 120 || (totalBytes > 0 && received >= totalBytes)) {
+                  lastEmit = now;
+                  const pct = totalBytes > 0 ? Math.min(99, Math.round((received / totalBytes) * 100)) : 0;
+                  tunnelState = {
+                    ...tunnelState,
+                    statusText: `Setting up Cloudflare (${pct}%)...`,
+                    downloadPercent: pct,
+                  };
+                  emitTunnelState();
+                }
+              });
+
+              res.on('error', () => {
+                try { ws.destroy(); } catch {}
+                cleanupPart();
+                finish({ ok: false, error: 'Download interrupted' });
+              });
+
+              ws.on('finish', () => {
+                if (!isValidWinExe(partPath)) {
+                  cleanupPart();
+                  return finish({ ok: false, error: 'Invalid cloudflared binary' });
+                }
+                try {
+                  if (fs.existsSync(targetExe)) fs.unlinkSync(targetExe);
+                  fs.renameSync(partPath, targetExe);
+                  finish({ ok: true, exePath: targetExe });
+                } catch {
+                  cleanupPart();
+                  finish({ ok: false, error: 'Failed to save cloudflared.exe' });
+                }
+              });
+
+              res.pipe(ws);
+            }
+          );
+
+          tunnelDownloadReq = req;
+          req.on('error', () => {
+            cleanupPart();
+            finish({ ok: false, error: 'Could not download Cloudflare tunnel' });
+          });
+        };
+
+        fetchUrl(downloadUrl, 6);
+      });
+    };
+
+    const waitForTunnelReachable = async (baseUrl, runId) => {
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline && tunnelRunId === runId) {
+        const ok = await new Promise((resolve) => {
+          const req = https.get(`${baseUrl}/api/health`, { timeout: 2000 }, (res) => {
+            res.resume();
+            resolve((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 500);
+          });
+          req.on('error', () => resolve(false));
+          req.on('timeout', () => {
+            try { req.destroy(); } catch {}
+            resolve(false);
+          });
+        });
+        if (ok) return true;
+        await new Promise((r) => setTimeout(r, 600));
+      }
+      return false;
+    };
+
+    const startCloudflaredTunnel = (exePath, runId) => {
+      tunnelState = {
+        active: false,
+        starting: true,
+        url: '',
+        provider: 'Cloudflare',
+        statusText: 'Connecting to Cloudflare...',
+        downloadPercent: 0,
+        error: '',
+      };
+      emitTunnelState();
+
+      return new Promise((resolve) => {
+        let settled = false;
+        let sawUrl = false;
+        const finish = (result) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          resolve(result);
+        };
+
+        const timeoutId = setTimeout(() => {
+          if (!tunnelState.active && !sawUrl) {
+            if (tunnelProcess) {
+              try { tunnelProcess.kill(); } catch {}
+              tunnelProcess = null;
+            }
+            finish({ ok: false, error: 'Cloudflare tunnel timed out' });
+          }
+        }, 30000);
+
+        let proc;
+        try {
+          proc = spawn(
+            exePath,
+            ['tunnel', '--url', `http://127.0.0.1:${currentLanPort}`, '--no-autoupdate'],
+            { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+          );
+        } catch {
+          return finish({ ok: false, error: 'Could not launch cloudflared' });
+        }
+
+        tunnelProcess = proc;
+
+        const handleOutput = (chunk) => {
+          const text = chunk.toString('utf8');
+          const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+          if (match && !sawUrl && tunnelRunId === runId) {
+            sawUrl = true;
+            const foundUrl = match[0];
+            tunnelState = {
+              ...tunnelState,
+              statusText: 'Verifying Cloudflare DNS...',
+            };
+            emitTunnelState();
+            waitForTunnelReachable(foundUrl, runId).then(() => {
+              if (tunnelRunId !== runId || tunnelProcess !== proc) {
+                return finish({ ok: false, canceled: true });
+              }
+              tunnelState = {
+                active: true,
+                starting: false,
+                url: foundUrl,
+                provider: 'Cloudflare',
+                statusText: '',
+                downloadPercent: 0,
+                error: '',
+              };
+              emitTunnelState();
+              finish({ ok: true, ...tunnelState });
+            });
+          }
+        };
+
+        proc.stdout.on('data', handleOutput);
+        proc.stderr.on('data', handleOutput);
+
+        proc.on('error', () => {
+          if (tunnelProcess === proc) tunnelProcess = null;
+          finish({ ok: false, error: 'Could not start Cloudflare tunnel' });
+        });
+
+        proc.on('exit', () => {
+          const wasStarting = tunnelState.starting;
+          if (tunnelProcess === proc) tunnelProcess = null;
+          if (wasStarting) {
+            finish({ ok: false, error: 'Cloudflare tunnel exited before connecting' });
+          } else if (tunnelState.active) {
+            tunnelState = {
+              active: false,
+              starting: false,
+              url: '',
+              provider: '',
+              statusText: '',
+              downloadPercent: 0,
+              error: '',
+            };
+            emitTunnelState();
+          }
+        });
+      });
+    };
+
+    const startSshFallbackTunnel = () => {
+      tunnelState = {
+        active: false,
+        starting: true,
+        url: '',
+        provider: 'localhost.run',
+        statusText: 'Connecting via fallback link...',
+        downloadPercent: 0,
+        error: '',
+      };
       emitTunnelState();
 
       return new Promise((resolve) => {
@@ -2144,7 +2445,6 @@ function createWindow(options = {}) {
           }
         }, 20000);
 
-        // Spawn Windows built-in OpenSSH reverse tunnel directly to this PC's embedded server
         const args = [
           '-o', 'StrictHostKeyChecking=accept-new',
           '-o', 'ExitOnForwardFailure=yes',
@@ -2158,8 +2458,16 @@ function createWindow(options = {}) {
         let proc;
         try {
           proc = spawn('ssh', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-        } catch (err) {
-          tunnelState = { active: false, starting: false, url: '', provider: '', error: 'OpenSSH is not available on this PC.' };
+        } catch {
+          tunnelState = {
+            active: false,
+            starting: false,
+            url: '',
+            provider: '',
+            statusText: '',
+            downloadPercent: 0,
+            error: 'Could not start Cloudflare or OpenSSH tunnel.',
+          };
           emitTunnelState();
           finish({ ok: false, error: tunnelState.error });
           return;
@@ -2176,6 +2484,8 @@ function createWindow(options = {}) {
               starting: false,
               url: match[0],
               provider: 'localhost.run',
+              statusText: '',
+              downloadPercent: 0,
               error: '',
             };
             emitTunnelState();
@@ -2188,7 +2498,15 @@ function createWindow(options = {}) {
 
         proc.on('error', () => {
           if (tunnelProcess === proc) tunnelProcess = null;
-          tunnelState = { active: false, starting: false, url: '', provider: '', error: 'Could not launch OpenSSH client.' };
+          tunnelState = {
+            active: false,
+            starting: false,
+            url: '',
+            provider: '',
+            statusText: '',
+            downloadPercent: 0,
+            error: 'Could not launch fallback OpenSSH client.',
+          };
           emitTunnelState();
           finish({ ok: false, error: tunnelState.error });
         });
@@ -2201,7 +2519,9 @@ function createWindow(options = {}) {
             starting: false,
             url: '',
             provider: '',
-            error: wasStarting ? 'Internet link closed before connecting (port 22 may be blocked).' : '',
+            statusText: '',
+            downloadPercent: 0,
+            error: wasStarting ? 'Internet link closed before connecting.' : '',
           };
           emitTunnelState();
           if (wasStarting) {
@@ -2209,6 +2529,42 @@ function createWindow(options = {}) {
           }
         });
       });
+    };
+
+    ipcMain.handle('tunnel:status', () => ({ ...tunnelState }));
+
+    ipcMain.handle('tunnel:stop', () => {
+      stopDirectTunnel();
+      return { ok: true };
+    });
+
+    ipcMain.handle('tunnel:start', async () => {
+      if (tunnelState.active && tunnelState.url && tunnelProcess) {
+        return { ok: true, ...tunnelState };
+      }
+      stopDirectTunnel();
+      const runId = tunnelRunId;
+
+      // 1. Try Cloudflare Quick Tunnel first (auto-downloads cloudflared.exe once on demand)
+      if (process.platform === 'win32') {
+        const binRes = await ensureCloudflaredBinary();
+        if (tunnelRunId !== runId) {
+          return { ok: false, canceled: true };
+        }
+        if (binRes.ok && binRes.exePath) {
+          const cfRes = await startCloudflaredTunnel(binRes.exePath, runId);
+          if (tunnelRunId !== runId) {
+            return { ok: false, canceled: true };
+          }
+          if (cfRes.ok) return cfRes;
+        }
+      }
+
+      if (tunnelRunId !== runId) {
+        return { ok: false, canceled: true };
+      }
+      // 2. Fallback to built-in OpenSSH (localhost.run) if Cloudflare couldn't connect
+      return startSshFallbackTunnel();
     });
 
     // Live Type to Active App v2 (Windows): native Win32 SendInput (KEYEVENTF_UNICODE + VK_BACK/RETURN/LEFT/RIGHT)
@@ -2713,6 +3069,10 @@ app.on('will-quit', () => {
   if (liveTypeHelper) {
     try { liveTypeHelper.kill(); } catch {}
     liveTypeHelper = null;
+  }
+  if (tunnelDownloadReq) {
+    try { tunnelDownloadReq.destroy(); } catch {}
+    tunnelDownloadReq = null;
   }
   if (tunnelProcess) {
     try { tunnelProcess.kill(); } catch {}

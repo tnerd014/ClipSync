@@ -114,8 +114,10 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
     starting: boolean;
     url: string;
     provider: string;
+    statusText?: string;
+    downloadPercent?: number;
     error: string;
-  }>({ active: false, starting: false, url: '', provider: '', error: '' });
+  }>({ active: false, starting: false, url: '', provider: '', statusText: '', downloadPercent: 0, error: '' });
 
   useEffect(() => {
     const api = typeof window !== 'undefined' ? (window as any).electronAPI : null;
@@ -431,12 +433,21 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
             <div className="rounded-xl bg-white/[0.05] p-3 text-center space-y-1.5">
               <Globe className="w-6 h-6 text-sky-300 mx-auto" />
               <p className="text-[11px] font-medium text-neutral-100 leading-snug">
-                Direct Internet Link
+                Cloudflare Direct Link
               </p>
               <p className="text-[10px] text-neutral-400 leading-snug">
-                Generates a temporary encrypted link straight to your PC so your phone can scan &amp; sync over mobile data — nothing hosted on a server.
+                Creates an encrypted Cloudflare tunnel straight to your PC for mobile data &amp; remote Wi-Fi — zero account, nothing hosted on a server.
               </p>
             </div>
+
+            {tunnelState.starting && (tunnelState.downloadPercent || 0) > 0 && (
+              <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400 rounded-full transition-all duration-150"
+                  style={{ width: `${Math.max(4, tunnelState.downloadPercent || 0)}%` }}
+                />
+              </div>
+            )}
 
             {tunnelState.error && (
               <p className="text-[10px] text-amber-300 text-center leading-snug px-1">
@@ -458,7 +469,7 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
               {tunnelState.starting ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Starting Link...</span>
+                  <span>{tunnelState.statusText || 'Starting Link...'}</span>
                 </>
               ) : (
                 <>
