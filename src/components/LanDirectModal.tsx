@@ -242,8 +242,8 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
   useEffect(() => {
     if (isOpen && showingActiveQr && qrAddress) {
       QRCode.toDataURL(qrAddress, {
-        width: 240,
-        margin: 1,
+        width: 280,
+        margin: 2,
         errorCorrectionLevel: 'M',
         color: {
           dark: '#0a0a0a',
@@ -459,6 +459,10 @@ export const LanDirectModal: React.FC<LanDirectModalProps> = ({
               type="button"
               disabled={tunnelState.starting}
               onClick={async () => {
+                // Auto-enable AES-256-GCM E2EE so notes & files over the internet tunnel are always end-to-end encrypted
+                if (!e2eeEnabled && onToggleE2ee) {
+                  onToggleE2ee();
+                }
                 const api = (window as any).electronAPI;
                 if (api?.startTunnel) {
                   await api.startTunnel();

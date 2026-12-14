@@ -982,9 +982,13 @@ async function startServer() {
           const signal = msg.signal;
           if (!targetDeviceId || !transferId || !signal || typeof signal !== 'object') return;
           if (targetDeviceId === senderMeta.deviceId) return;
-          const allowedKinds = new Set(['offer', 'answer', 'ice', 'cancel', 'unavailable']);
+          const allowedKinds = new Set([
+            'offer', 'answer', 'ice', 'cancel', 'unavailable',
+            'ws-fallback', 'ws-meta', 'ws-chunk', 'ws-ack', 'ws-done',
+          ]);
           if (typeof signal.kind !== 'string' || !allowedKinds.has(signal.kind)) return;
-          if (JSON.stringify(signal).length > 65536) return;
+          const maxSignalLen = signal.kind === 'ws-chunk' ? 196608 : 65536;
+          if (JSON.stringify(signal).length > maxSignalLen) return;
           sendToDeviceInSession(currentSessionId, targetDeviceId, {
             type: 'rtc:signal',
             transferId,

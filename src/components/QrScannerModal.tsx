@@ -112,6 +112,8 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const [torchOn, setTorchOn] = useState(false);
 
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const nativeStreamRef = useRef<MediaStream | null>(null);
   const onScanSuccessRef = useRef(onScanSuccess);
   const onCloseRef = useRef(onClose);
   const soundEnabledRef = useRef(soundEnabled);
@@ -160,77 +162,188 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       triggerHaptic();
       autoCloseTimerRef.current = setTimeout(() => {
         onCloseRef.current();
-      }, 900);
+      }, 350);
       return () => {
         if (autoCloseTimerRef.current) clearTimeout(autoCloseTimerRef.current);
       };
     }
   }, [isOpen, scanSummary, scanStartedAt, connectionFeedback]);
 
-  // Camera lifecycle — runs ONLY while modal is open and waiting to scan (never restarts on parent re-renders)
+  // Camera lifecycle — prefers native hardware BarcodeDetector on 720p continuous-autofocus stream (~150ms scan)
+  // with automatic html5-qrcode fallback on browsers without BarcodeDetector.
   useEffect(() => {
     if (!isOpen || scanSummary) return;
 
     let isMounted = true;
     let handledScan = false;
+    let scanLoopTimer: ReturnType<typeof setTimeout> | null = null;
     setCameraState('starting');
     setScannerError(null);
     setTorchSupported(false);
     setTorchOn(false);
 
+    const stopNativeCamera = () => {
+      if (scanLoopTimer) {
+        clearTimeout(scanLoopTimer);
+        scanLoopTimer = null;
+      }
+      if (nativeStreamRef.current) {
+        nativeStreamRef.current.getTracks().forEach((t) => {
+          try { t.stop(); } catch {}
+        });
+        nativeStreamRef.current = null;
+      }
+      if (nativeVideoRef.current) {
+        try { nativeVideoRef.current.srcObject = null; } catch {}
+      }
+    };
+
+    const handleDecoded = (decodedText: string, stopFn: () => void) => {
+      if (!isMounted || handledScan) return;
+      const parsed = parseScannedTarget(decodedText);
+      if (!parsed) {
+        setInvalidQrNotice('Not a NoteJotter QR — keep aiming');
+        if (invalidTimerRef.current) clearTimeout(invalidTimerRef.current);
+        invalidTimerRef.current = setTimeout(() => {
+          setInvalidQrNotice(null);
+        }, 2200);
+        return;
+      }
+
+      handledScan = true;
+      triggerHaptic();
+      playSyncChime(soundEnabledRef.current);
+      const now = Date.now();
+      setInvalidQrNotice(null);
+      setScanStartedAt(now);
+      setElapsedSec(0);
+      setScanSummary(parsed);
+
+      // Connect immediately in parallel with camera teardown (saves ~500-800ms)
+      onScanSuccessRef.current(parsed.raw);
+      stopFn();
+    };
+
     const timer = setTimeout(async () => {
       if (!isMounted) return;
+
+      // Fast-path: Native Android Chromium / Chrome hardware BarcodeDetector
+      let useNativeDetector = false;
+      const BarcodeDetectorCtor = (window as any).BarcodeDetector;
+      if (typeof BarcodeDetectorCtor === 'function') {
+        try {
+          const formats: string[] =
+            typeof BarcodeDetectorCtor.getSupportedFormats === 'function'
+              ? await BarcodeDetectorCtor.getSupportedFormats()
+              : ['qr_code'];
+          if (formats.includes('qr_code')) {
+            useNativeDetector = true;
+          }
+        } catch {}
+      }
+
+      if (useNativeDetector && nativeVideoRef.current) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+          if (!isMounted) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          nativeStreamRef.current = stream;
+          const track = stream.getVideoTracks()[0];
+          // Enable continuous autofocus if supported for crisp dense QR reading
+          try {
+            const caps = (track as any)?.getCapabilities?.();
+            if (caps?.focusMode?.includes?.('continuous')) {
+              await (track as any).applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+            }
+            if (caps && 'torch' in caps && caps.torch) {
+              setTorchSupported(true);
+            }
+          } catch {}
+
+          const videoEl = nativeVideoRef.current;
+          videoEl.srcObject = stream;
+          await videoEl.play().catch(() => {});
+          if (!isMounted) {
+            stopNativeCamera();
+            return;
+          }
+          setCameraState('scanning');
+
+          const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+          const tick = async () => {
+            if (!isMounted || handledScan || !nativeVideoRef.current) return;
+            try {
+              if (nativeVideoRef.current.readyState >= 2) {
+                const results = await detector.detect(nativeVideoRef.current);
+                if (Array.isArray(results) && results.length > 0) {
+                  for (const item of results) {
+                    const raw = String(item?.rawValue || '').trim();
+                    if (raw) {
+                      handleDecoded(raw, stopNativeCamera);
+                      if (handledScan) return;
+                    }
+                  }
+                }
+              }
+            } catch {}
+            if (isMounted && !handledScan) {
+              scanLoopTimer = setTimeout(tick, 65);
+            }
+          };
+          scanLoopTimer = setTimeout(tick, 65);
+          return;
+        } catch (err: any) {
+          stopNativeCamera();
+          const msg = String(err?.message || err || '').toLowerCase();
+          if (msg.includes('permission') || msg.includes('notallowed') || msg.includes('denied')) {
+            if (isMounted) {
+              setCameraState('error');
+              setScannerError('Camera permission denied');
+            }
+            return;
+          }
+          // Fall through to html5-qrcode on non-permission errors
+        }
+      }
+
+      // Fallback: html5-qrcode with native detector hint & generous full-frame scan area
       try {
         const scanner = new Html5Qrcode(containerId, {
           formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+          experimentalFeatures: { useBarCodeDetectorIfSupported: true },
           verbose: false,
-        });
+        } as any);
         scannerRef.current = scanner;
 
         await scanner.start(
           { facingMode: 'environment' },
           {
-            fps: 15,
+            fps: 20,
             qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
               const edge = Math.min(viewfinderWidth, viewfinderHeight);
-              const size = Math.max(150, Math.min(240, Math.floor(edge * 0.8)));
+              const size = Math.max(200, Math.floor(edge * 0.88));
               return { width: size, height: size };
             },
-            aspectRatio: 1.0,
           },
           (decodedText) => {
-            if (!isMounted || handledScan) return;
-            const parsed = parseScannedTarget(decodedText);
-            if (!parsed) {
-              setInvalidQrNotice('Not a NoteJotter QR — keep aiming');
-              if (invalidTimerRef.current) clearTimeout(invalidTimerRef.current);
-              invalidTimerRef.current = setTimeout(() => {
-                setInvalidQrNotice(null);
-              }, 2200);
-              return;
-            }
-
-            handledScan = true;
-            triggerHaptic();
-            playSyncChime(soundEnabledRef.current);
-            const now = Date.now();
-            setInvalidQrNotice(null);
-            setScanStartedAt(now);
-            setElapsedSec(0);
-            setScanSummary(parsed);
-
-            scanner
-              .stop()
-              .catch(() => {})
-              .finally(() => {
-                try {
-                  scanner.clear();
-                } catch {}
-                if (scannerRef.current === scanner) {
-                  scannerRef.current = null;
-                }
-                onScanSuccessRef.current(parsed.raw);
-              });
+            handleDecoded(decodedText, () => {
+              scanner
+                .stop()
+                .catch(() => {})
+                .finally(() => {
+                  try { scanner.clear(); } catch {}
+                  if (scannerRef.current === scanner) scannerRef.current = null;
+                });
+            });
           },
           () => {}
         );
@@ -263,11 +376,12 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
           setScannerError('Camera unavailable');
         }
       }
-    }, 150);
+    }, 60);
 
     return () => {
       isMounted = false;
       clearTimeout(timer);
+      stopNativeCamera();
       const activeScanner = scannerRef.current;
       scannerRef.current = null;
       if (activeScanner) {
@@ -294,10 +408,11 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
   const applyTorchState = async (enable: boolean): Promise<boolean> => {
     const scanner = scannerRef.current as any;
 
-    // 1. Direct MediaStreamTrack.applyConstraints (most reliable on Android Chromium WebView)
+    // 1. Direct MediaStreamTrack.applyConstraints (native BarcodeDetector stream or html5-qrcode video)
     try {
-      const videoEl = document.querySelector(`#${containerId} video`) as HTMLVideoElement | null;
-      const stream = videoEl?.srcObject as MediaStream | null;
+      const stream =
+        nativeStreamRef.current ||
+        ((document.querySelector(`#${containerId} video`) as HTMLVideoElement | null)?.srcObject as MediaStream | null);
       const track = stream?.getVideoTracks?.()[0];
       if (track && typeof track.applyConstraints === 'function') {
         await track.applyConstraints({ advanced: [{ torch: enable } as any] });
@@ -374,6 +489,12 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
       {/* Full-Bleed Live Camera Background */}
       {!scanSummary && cameraState !== 'error' && (
         <div className="absolute inset-0 overflow-hidden bg-black nj-qr-viewport">
+          <video
+            ref={nativeVideoRef}
+            playsInline
+            muted
+            className="absolute inset-0 w-full h-full object-cover"
+          />
           <div id={containerId} className="w-full h-full" />
         </div>
       )}

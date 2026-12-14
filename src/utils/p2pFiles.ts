@@ -12,6 +12,8 @@ import {
 } from './crypto';
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB safe SCTP binary frame across desktop & Android WebView
+const WS_RELAY_CHUNK_SIZE = 48 * 1024; // 48 KB encrypted chunk for WebSocket tunnel fallback (~64 KB base64)
+const WS_FALLBACK_DELAY_MS = 4500; // Auto-switch to encrypted WS relay if WebRTC P2P is blocked by NAT/firewall
 const MAX_BUFFERED_AMOUNT = 2 * 1024 * 1024; // 2 MB pause threshold
 const LOW_BUFFERED_THRESHOLD = 512 * 1024; // 512 KB resume threshold
 const HANDSHAKE_TIMEOUT_MS = 18_000;
@@ -32,7 +34,12 @@ export type RtcSignalPayload =
   | { kind: 'answer'; sdp: RTCSessionDescriptionInit }
   | { kind: 'ice'; candidate: RTCIceCandidateInit }
   | { kind: 'cancel' }
-  | { kind: 'unavailable'; reason?: string };
+  | { kind: 'unavailable'; reason?: string }
+  | { kind: 'ws-fallback' }
+  | { kind: 'ws-meta'; totalBytes: number; encrypted: boolean; salt?: string }
+  | { kind: 'ws-chunk'; seq: number; b64: string }
+  | { kind: 'ws-ack'; seq: number }
+  | { kind: 'ws-done' };
 
 interface ActiveSession {
   transferId: string;
@@ -45,10 +52,16 @@ interface ActiveSession {
   remoteDescSet: boolean;
   canceled: boolean;
   finished: boolean;
+  wsRelayMode?: boolean;
   timeoutId: ReturnType<typeof setTimeout> | null;
   writableStream?: any;
   androidSaveToken?: string;
   electronSaveToken?: string;
+  onWsMeta?: (meta: { totalBytes: number; encrypted: boolean; salt?: string }) => void;
+  onWsChunk?: (seq: number, b64: string) => void;
+  onWsDone?: () => void;
+  onWsFallback?: () => void;
+  onWsAck?: (seq: number) => void;
 }
 
 interface AndroidFileBridge {
@@ -801,14 +814,49 @@ export class P2pFileManager {
 
     emit({ status: 'connecting' });
 
+    let expectedBytes = fileSize;
+    let receivedBytes = 0;
+    let isEncrypted = false;
+    let aesKey: CryptoKey | null = null;
+    let startTime = Date.now();
+    let lastEmit = 0;
+    const memoryChunks: Uint8Array[] = [];
+    const previewChunks: Uint8Array[] = [];
+    let previewBytes = 0;
+    let chain = Promise.resolve();
+
+    const triggerWsFallback = () => {
+      if (session.wsRelayMode || session.canceled || session.finished) return;
+      if (session.dc && session.dc.readyState === 'open') return;
+      session.wsRelayMode = true;
+      if (session.timeoutId) {
+        clearTimeout(session.timeoutId);
+        session.timeoutId = null;
+      }
+      try {
+        pc.onicecandidate = null;
+        pc.onconnectionstatechange = null;
+        pc.ondatachannel = null;
+        pc.close();
+      } catch {}
+      startTime = Date.now();
+      emit({ status: 'connecting' });
+      this.callbacks.sendSignal(senderDeviceId, transferId, { kind: 'ws-fallback' });
+      session.timeoutId = setTimeout(() => {
+        if (!session.finished && !session.canceled && receivedBytes === 0) {
+          this.failSession(session, 'Transfer timed out — check connection');
+        }
+      }, 20000);
+    };
+
     session.timeoutId = setTimeout(() => {
       if (!session.finished && !session.canceled && (!session.dc || session.dc.readyState !== 'open')) {
-        this.failSession(session, 'Direct P2P blocked by firewall — try same Wi-Fi');
+        triggerWsFallback();
       }
-    }, HANDSHAKE_TIMEOUT_MS);
+    }, WS_FALLBACK_DELAY_MS);
 
     pc.onicecandidate = (e) => {
-      if (e.candidate && !session.canceled && !session.finished) {
+      if (e.candidate && !session.canceled && !session.finished && !session.wsRelayMode) {
         this.callbacks.sendSignal(senderDeviceId, transferId, {
           kind: 'ice',
           candidate: e.candidate.toJSON(),
@@ -817,52 +865,30 @@ export class P2pFileManager {
     };
 
     pc.onconnectionstatechange = () => {
-      if (session.canceled || session.finished) return;
+      if (session.canceled || session.finished || session.wsRelayMode) return;
       if (pc.connectionState === 'failed') {
-        this.failSession(session, 'Direct P2P blocked by firewall — try same Wi-Fi');
+        triggerWsFallback();
       } else if (pc.connectionState === 'disconnected') {
         // Give ICE 4s to recover transiently before failing
         setTimeout(() => {
-          if (!session.canceled && !session.finished && pc.connectionState !== 'connected') {
-            this.failSession(session, 'Peer disconnected');
+          if (!session.canceled && !session.finished && !session.wsRelayMode && pc.connectionState !== 'connected') {
+            if (receivedBytes === 0) {
+              triggerWsFallback();
+            } else {
+              this.failSession(session, 'Peer disconnected');
+            }
           }
         }, 4000);
       }
     };
 
-    pc.ondatachannel = (event) => {
-      const dc = event.channel;
-      dc.binaryType = 'arraybuffer';
-      session.dc = dc;
+    const processIncomingPayload = (payload: string | ArrayBuffer | Blob) => {
+      if (session.canceled || session.finished) return;
 
-      let expectedBytes = fileSize;
-      let receivedBytes = 0;
-      let isEncrypted = false;
-      let aesKey: CryptoKey | null = null;
-      let startTime = Date.now();
-      let lastEmit = 0;
-      const memoryChunks: Uint8Array[] = [];
-      const previewChunks: Uint8Array[] = [];
-      let previewBytes = 0;
-      let chain = Promise.resolve();
-
-      dc.onopen = () => {
-        if (session.timeoutId) {
-          clearTimeout(session.timeoutId);
-          session.timeoutId = null;
-        }
-        startTime = Date.now();
-        emit({ status: 'transferring' });
-      };
-
-      dc.onmessage = (msgEvt) => {
+      chain = chain.then(async () => {
         if (session.canceled || session.finished) return;
-        const payload = msgEvt.data;
 
-        chain = chain.then(async () => {
-          if (session.canceled || session.finished) return;
-
-          if (typeof payload === 'string') {
+        if (typeof payload === 'string') {
             try {
               const ctrl = JSON.parse(payload);
               if (ctrl.kind === 'meta') {
@@ -1075,9 +1101,68 @@ export class P2pFileManager {
         });
       };
 
+    session.onWsMeta = (meta) => {
+      if (session.canceled || session.finished) return;
+      if (session.timeoutId) {
+        clearTimeout(session.timeoutId);
+        session.timeoutId = null;
+      }
+      startTime = Date.now();
+      emit({ status: 'transferring' });
+      processIncomingPayload(JSON.stringify({ kind: 'meta', ...meta }));
+    };
+
+    session.onWsChunk = (seq, b64) => {
+      if (session.canceled || session.finished) return;
+      try {
+        const buf = base64ToArrayBuffer(b64);
+        processIncomingPayload(buf);
+        chain = chain.then(() => {
+          if (!session.canceled && !session.finished) {
+            this.callbacks.sendSignal(senderDeviceId, transferId, { kind: 'ws-ack', seq });
+          }
+        });
+      } catch {
+        this.failSession(session, 'Corrupted chunk received');
+      }
+    };
+
+    session.onWsDone = () => {
+      if (session.canceled || session.finished) return;
+      processIncomingPayload(JSON.stringify({ kind: 'done' }));
+    };
+
+    pc.ondatachannel = (event) => {
+      if (session.wsRelayMode) return;
+      const dc = event.channel;
+      dc.binaryType = 'arraybuffer';
+      session.dc = dc;
+
+      dc.onopen = () => {
+        if (session.wsRelayMode) {
+          try { dc.close(); } catch {}
+          return;
+        }
+        if (session.timeoutId) {
+          clearTimeout(session.timeoutId);
+          session.timeoutId = null;
+        }
+        startTime = Date.now();
+        emit({ status: 'transferring' });
+      };
+
+      dc.onmessage = (msgEvt) => {
+        if (session.wsRelayMode) return;
+        processIncomingPayload(msgEvt.data);
+      };
+
       dc.onerror = () => {
-        if (!session.canceled && !session.finished) {
-          this.failSession(session, 'Data channel error');
+        if (!session.canceled && !session.finished && !session.wsRelayMode) {
+          if (receivedBytes === 0) {
+            triggerWsFallback();
+          } else {
+            this.failSession(session, 'Data channel error');
+          }
         }
       };
     };
@@ -1164,9 +1249,175 @@ export class P2pFileManager {
     };
 
     pc.onconnectionstatechange = () => {
-      if (session.canceled || session.finished) return;
-      if (pc.connectionState === 'failed') {
-        this.failSession(session, 'Direct P2P connection failed');
+      // Do not fail immediately on ICE failure: receiver will send 'ws-fallback' to stream via encrypted WebSocket
+      if (session.canceled || session.finished || session.wsRelayMode) return;
+    };
+
+    session.onWsFallback = async () => {
+      if (session.wsRelayMode || session.canceled || session.finished) return;
+      session.wsRelayMode = true;
+      if (session.timeoutId) {
+        clearTimeout(session.timeoutId);
+        session.timeoutId = null;
+      }
+      try {
+        dc.onopen = null;
+        dc.close();
+      } catch {}
+      try {
+        pc.onicecandidate = null;
+        pc.onconnectionstatechange = null;
+        pc.close();
+      } catch {}
+
+      try {
+        const { enabled, key } = this.callbacks.getE2eeSecret();
+        let aesKey: CryptoKey | null = null;
+        let salt: string | undefined;
+        let encrypted = false;
+
+        if (enabled && key.trim() && isWebCryptoAvailable()) {
+          const prepared = await prepareBinaryAesKey(key);
+          if (prepared) {
+            aesKey = prepared.key;
+            salt = prepared.salt;
+            encrypted = true;
+          }
+        }
+
+        this.callbacks.sendSignal(requesterDeviceId, transferId, {
+          kind: 'ws-meta',
+          totalBytes: totalFileSize,
+          encrypted,
+          salt,
+        });
+
+        let ackedSeq = -1;
+        let ackWaiter: (() => void) | null = null;
+        session.onWsAck = (seq: number) => {
+          if (seq > ackedSeq) ackedSeq = seq;
+          if (ackWaiter) {
+            const fn = ackWaiter;
+            ackWaiter = null;
+            fn();
+          }
+        };
+
+        const waitForAck = (targetSeq: number) =>
+          new Promise<boolean>((resolve) => {
+            if (ackedSeq >= targetSeq || session.canceled || session.finished) {
+              return resolve(!session.canceled && !session.finished);
+            }
+            const timer = setTimeout(() => {
+              ackWaiter = null;
+              resolve(false);
+            }, 15000);
+            const check = () => {
+              if (ackedSeq >= targetSeq) {
+                clearTimeout(timer);
+                resolve(true);
+              } else if (session.canceled || session.finished) {
+                clearTimeout(timer);
+                resolve(false);
+              } else {
+                ackWaiter = check;
+              }
+            };
+            ackWaiter = check;
+          });
+
+        const startTime = Date.now();
+        let lastEmit = 0;
+        let offset = 0;
+        let seq = 0;
+
+        while (offset < totalFileSize) {
+          if (session.canceled || session.finished) return;
+
+          // Sliding window of 2 chunks (~96 KB in flight) for smooth speed without saturating WS
+          if (seq >= 2 && ackedSeq < seq - 2) {
+            const ok = await waitForAck(seq - 1);
+            if (!ok) {
+              if (!session.canceled && !session.finished) {
+                this.failSession(session, 'Transfer stalled — peer did not acknowledge');
+              }
+              return;
+            }
+          }
+
+          let plainBuf: ArrayBuffer;
+          const chunkLen = Math.min(WS_RELAY_CHUNK_SIZE, totalFileSize - offset);
+          if (file) {
+            const slice = file.slice(offset, offset + chunkLen);
+            plainBuf = await slice.arrayBuffer();
+          } else if (nativeRef && nativeRef.kind === 'electron') {
+            const electron = getElectronFileBridge();
+            const res = await electron?.readSharedFileChunk?.(nativeRef.sharedId, offset, chunkLen);
+            if (!res || !res.ok || !res.base64) {
+              this.failSession(session, res?.reason || 'File was moved or deleted on PC');
+              return;
+            }
+            plainBuf = base64ToArrayBuffer(res.base64);
+          } else if (nativeRef && nativeRef.kind === 'android') {
+            const android = getAndroidFileBridge();
+            const raw = android?.readSharedChunk?.(nativeRef.sharedId, offset, chunkLen);
+            const res = raw ? JSON.parse(raw) : null;
+            if (!res || !res.ok || !res.base64) {
+              this.failSession(session, res?.reason || 'File was moved or deleted on Android');
+              return;
+            }
+            plainBuf = base64ToArrayBuffer(res.base64);
+          } else {
+            this.failSession(session, 'File source unavailable');
+            return;
+          }
+
+          if (plainBuf.byteLength === 0) break;
+          const wireBuf = aesKey ? await encryptBinaryChunk(plainBuf, aesKey) : plainBuf;
+          if (session.canceled || session.finished) return;
+
+          this.callbacks.sendSignal(requesterDeviceId, transferId, {
+            kind: 'ws-chunk',
+            seq,
+            b64: bytesToBase64(new Uint8Array(wireBuf)),
+          });
+
+          seq += 1;
+          offset += plainBuf.byteLength;
+          const now = Date.now();
+          if (now - lastEmit >= 120 || offset >= totalFileSize) {
+            lastEmit = now;
+            const elapsedSec = Math.max((now - startTime) / 1000, 0.05);
+            emit({
+              status: 'transferring',
+              transferredBytes: offset,
+              totalBytes: totalFileSize,
+              percent: totalFileSize > 0 ? Math.min(99, Math.round((offset / totalFileSize) * 100)) : 100,
+              speedBps: Math.round(offset / elapsedSec),
+            });
+          }
+        }
+
+        if (seq > 0 && ackedSeq < seq - 1) {
+          await waitForAck(seq - 1);
+        }
+        if (session.canceled || session.finished) return;
+
+        this.callbacks.sendSignal(requesterDeviceId, transferId, { kind: 'ws-done' });
+        session.finished = true;
+        const elapsedSec = Math.max((Date.now() - startTime) / 1000, 0.05);
+        emit({
+          status: 'done',
+          transferredBytes: totalFileSize,
+          totalBytes: totalFileSize,
+          percent: 100,
+          speedBps: Math.round(totalFileSize / elapsedSec),
+        });
+        this.cleanupSession(transferId);
+      } catch (err: any) {
+        if (!session.canceled && !session.finished) {
+          this.failSession(session, err?.message || 'Encrypted relay transfer failed');
+        }
       }
     };
 
@@ -1348,6 +1599,29 @@ export class P2pFileManager {
       this.failSession(session, signal.reason || 'File unavailable on sender');
       return;
     }
+
+    if (signal.kind === 'ws-fallback' && session.direction === 'send') {
+      session.onWsFallback?.();
+      return;
+    }
+    if (signal.kind === 'ws-meta' && session.direction === 'receive') {
+      session.onWsMeta?.(signal);
+      return;
+    }
+    if (signal.kind === 'ws-chunk' && session.direction === 'receive') {
+      session.onWsChunk?.(signal.seq, signal.b64);
+      return;
+    }
+    if (signal.kind === 'ws-ack' && session.direction === 'send') {
+      session.onWsAck?.(signal.seq);
+      return;
+    }
+    if (signal.kind === 'ws-done' && session.direction === 'receive') {
+      session.onWsDone?.();
+      return;
+    }
+
+    if (session.wsRelayMode) return;
 
     try {
       if (signal.kind === 'offer' && session.direction === 'receive') {
